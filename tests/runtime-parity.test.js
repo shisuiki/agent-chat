@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { readFileSync } from 'fs';
 import path from 'path';
-import { pathToFileURL } from 'url';
 
 describe('runtime parity regressions', () => {
   test('MCP auto-registration uses the shared server identity resolver', () => {
@@ -54,7 +53,6 @@ describe('runtime parity regressions', () => {
       expect(source).not.toContain('write_launch_env "AGENTCHAT_AGENT_MODEL_VERSION"');
       expect(source).not.toContain('write_launch_env "AGENTCHAT_AGENT_HOME"');
       expect(source).not.toContain('write_launch_env "AGENTCHAT_AGENT_WORKDIR"');
-      expect(source).not.toContain('write_launch_env "AGENTCHAT_SUBCONSCIOUS_PLUGIN_ROOT"');
     }
   });
 
@@ -75,26 +73,12 @@ describe('runtime parity regressions', () => {
     expect(upV1Source).toContain('require_backend_name_absent_for_explicit_resume "$NAME"');
   });
 
-  test('deployment and upstream helpers avoid machine-specific hardcoded home paths', async () => {
+  test('deployment helpers avoid machine-specific hardcoded home paths', () => {
     const autodeploySource = readFileSync(path.resolve('scripts/agentchat-stable-autodeploy.sh'), 'utf-8');
     const autostartSource = readFileSync(path.resolve('bin/agentchat-autostart.sh'), 'utf-8');
-    const previousRoot = process.env.AGENT_CHAT_ROOT;
-    const previousUpstreamRoot = process.env.UPSTREAM_CLAUDE_SUBCONSCIOUS_ROOT;
-    try {
-      process.env.AGENT_CHAT_ROOT = '/tmp/agent-chat-root';
-      delete process.env.UPSTREAM_CLAUDE_SUBCONSCIOUS_ROOT;
-      const moduleUrl = pathToFileURL(path.resolve('lib/upstream-claude-subconscious.js')).href;
-      const upstreamModule = await import(`${moduleUrl}?test=${Date.now()}`);
 
-      expect(autodeploySource).not.toMatch(/\/home\/[a-z_][a-z0-9_-]*\/.*agent-chat/);
-      expect(autostartSource).not.toMatch(/export HOME="\/home\/[a-z_][a-z0-9_-]*"/);
-      expect(upstreamModule.UPSTREAM_CLAUDE_SUBCONSCIOUS_ROOT).toBe('/tmp/claude-subconscious');
-    } finally {
-      if (previousRoot === undefined) delete process.env.AGENT_CHAT_ROOT;
-      else process.env.AGENT_CHAT_ROOT = previousRoot;
-      if (previousUpstreamRoot === undefined) delete process.env.UPSTREAM_CLAUDE_SUBCONSCIOUS_ROOT;
-      else process.env.UPSTREAM_CLAUDE_SUBCONSCIOUS_ROOT = previousUpstreamRoot;
-    }
+    expect(autodeploySource).not.toMatch(/\/home\/[a-z_][a-z0-9_-]*\/.*agent-chat/);
+    expect(autostartSource).not.toMatch(/export HOME="\/home\/[a-z_][a-z0-9_-]*"/);
   });
 
   test('push-relay check_inbox hint exists', () => {

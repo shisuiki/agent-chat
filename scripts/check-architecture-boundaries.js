@@ -224,7 +224,6 @@ function validateRouteAuth(fileName, source, route, expectedAuth) {
     'requireAgentToken',
     'requireBridgeSecret',
     '_alertTransitionAuth',
-    'authorizeSubconsciousEventIngest(req)',
     'authorizeMessageDetailAccess(req',
     'authorizeAgentCredential(req',
     'isLocalRequest(req)',
@@ -262,8 +261,6 @@ function validateRouteAuth(fileName, source, route, expectedAuth) {
       return has('requireAgentToken') ? null : `${fileName}:${route.line} ${routeKey(route)} expected requireAgentToken fallback`;
     case 'local-only':
       return has('isLocalRequest(req)') ? null : `${fileName}:${route.line} ${routeKey(route)} expected isLocalRequest(req) local-only guard`;
-    case 'subconscious-event-token-or-local':
-      return has('authorizeSubconsciousEventIngest(req)') ? null : `${fileName}:${route.line} ${routeKey(route)} expected authorizeSubconsciousEventIngest(req)`;
     case 'message-detail-access':
       return has('authorizeMessageDetailAccess(req') ? null : `${fileName}:${route.line} ${routeKey(route)} expected authorizeMessageDetailAccess(req)`;
     case 'agent-credential':

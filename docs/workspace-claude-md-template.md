@@ -43,8 +43,8 @@ The supervisor-local sibling workspace lives at `../supervisor/`. It keeps super
 | `projects/` | Managed project trees (code, tests, git) | Yes — primary work area |
 | `docs/` | `plan.md`, `progress.md`, `projects.md`, `agent-knowledge.md` | Yes — coordination only |
 | `data/` | Runtime tool caches (e.g. mcp-media-cache) | Managed by tools, not by agent |
-| `.claude/` | Claude settings, subconscious hook config | Managed by system; read for debugging |
-| `../state/` | Runtime state: subconscious events, locks, resume-id, letta | System-owned — do not edit |
+| `.claude/` | Claude settings | Managed by system; read for debugging |
+| `../state/` | Runtime state: locks, resume-id | System-owned — do not edit |
 | `../supervisor/` | Supervisor-local sibling workspace | Read as needed; do not treat it as canonical task state |
 | Root `AGENTS.md` | Framework entry file equivalent to `CLAUDE.md` | No — system-provisioned |
 | Root `CLAUDE.md` | Framework entry file equivalent to `AGENTS.md` | No — system-provisioned |

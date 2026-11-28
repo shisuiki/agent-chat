@@ -51,7 +51,6 @@ init-profile options:
   [--mcp-config <path>]
   [--description <text>]
   [--agent-type <claude-code|codex>]
-  [--subconscious-enabled <true|false>]
   [--notes <text>]
   [--created-by <name>]
 
@@ -64,7 +63,6 @@ create-run options:
   [--created-by <name>]
   [--agent-type <claude-code|codex>]
   [--model-override <model>]
-  [--subconscious-mode <mode>]
   [--attempts <n>]
 
 prepare-trial options:
@@ -92,15 +90,6 @@ function normalizeText(value, maxLen = 4096) {
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
 }
 
-function parseBool(value, fallback = null) {
-  if (value === null || value === undefined) return fallback;
-  const raw = String(value).trim().toLowerCase();
-  if (!raw) return fallback;
-  if (['1', 'true', 'yes', 'on'].includes(raw)) return true;
-  if (['0', 'false', 'no', 'off'].includes(raw)) return false;
-  throw new Error(`invalid boolean: ${value}`);
-}
-
 function parsePositiveInt(value, fallback) {
   const n = Number.parseInt(String(value || '').trim(), 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -117,14 +106,6 @@ function defaultBenchmarkBackendUrl(env = process.env) {
   const explicit = normalizeText(env.AGENT_CHAT_BENCH_API || env.AGENT_CHAT_API, 2048);
   if (explicit) return explicit.replace(/\/$/, '');
   return `http://127.0.0.1:${defaultBenchmarkBackendPort(env)}`;
-}
-
-function benchmarkSubconsciousEventUrl(env = process.env) {
-  return `${defaultBenchmarkBackendUrl(env)}/api/subconscious/events`;
-}
-
-function benchmarkSubconsciousInvokeUrl(env = process.env) {
-  return `${defaultBenchmarkBackendUrl(env)}/api/subconscious/runtime/invoke`;
 }
 
 function resolveAbsFile(value, label, required = true) {
@@ -580,7 +561,7 @@ function ensureCleanPath(targetPath) {
   throw new Error(`target already exists: ${targetPath}`);
 }
 
-function buildProfilePayload({ profileId, version, description, agentType, docsFiles, claudeSettingsPath, mcpTemplatePath, subconsciousEnabled, notes, createdBy, paths }) {
+function buildProfilePayload({ profileId, version, description, agentType, docsFiles, claudeSettingsPath, mcpTemplatePath, notes, createdBy, paths }) {
   return {
     schema: BENCHMARK_PROFILE_SCHEMA,
     profileId,
@@ -607,18 +588,6 @@ function buildProfilePayload({ profileId, version, description, agentType, docsF
         scaffoldOnly: true,
       },
     },
-    subconsciousDefaults: {
-      enabled: subconsciousEnabled,
-      runtimeContractDefaults: {
-        configFamily: 'SUBCONSCIOUS_LLM_*',
-        guidanceMode: 'runtime-or-manual-fallback',
-        allowedHooks: ['UserPromptSubmit', 'PreToolUse'],
-      },
-      memoryMode: {
-        kind: 'local-episodic-journal',
-        path: 'state/subconscious/memory.json',
-      },
-    },
     metadata: {
       createdBy: createdBy || 'unknown',
       notes: notes || '',
@@ -642,7 +611,6 @@ function initProfile(args) {
   const notes = normalizeText(args.notes, 4000) || '';
   const createdBy = normalizeText(args['created-by'], 128) || process.env.USER || 'unknown';
   const agentType = normalizeAgentType(args['agent-type'] || 'claude-code');
-  const subconsciousEnabled = parseBool(args['subconscious-enabled'], false);
   if (!profileId) throw new Error('invalid --profile-id');
   if (!version) throw new Error('invalid --version');
   if (!agentType) throw new Error('invalid --agent-type');
@@ -669,19 +637,6 @@ function initProfile(args) {
   };
   walk(paths.docsDir);
 
-  writeJson(path.join(paths.configDir, 'subconscious.json'), {
-    enabled: subconsciousEnabled,
-    runtimeContractDefaults: {
-      configFamily: 'SUBCONSCIOUS_LLM_*',
-      guidanceMode: 'runtime-or-manual-fallback',
-      allowedHooks: ['UserPromptSubmit', 'PreToolUse'],
-    },
-    memoryMode: {
-      kind: 'local-episodic-journal',
-      path: 'state/subconscious/memory.json',
-    },
-  });
-
   const profile = buildProfilePayload({
     profileId,
     version,
@@ -690,7 +645,6 @@ function initProfile(args) {
     docsFiles: docsFiles.sort(),
     claudeSettingsPath,
     mcpTemplatePath: mcpConfigPath,
-    subconsciousEnabled,
     notes,
     createdBy,
     paths,
@@ -717,7 +671,6 @@ function createRun(args) {
   const createdBy = normalizeText(args['created-by'], 128) || process.env.USER || 'unknown';
   const agentType = normalizeAgentType(args['agent-type'] || 'claude-code');
   const modelOverride = normalizeText(args['model-override'], 128);
-  const subconsciousMode = normalizeText(args['subconscious-mode'], 128) || 'profile-default';
   const attempts = parsePositiveInt(args.attempts, 1);
   if (!profileId) throw new Error('invalid --profile-id');
   if (!version) throw new Error('invalid --version');
@@ -745,7 +698,6 @@ function createRun(args) {
     profile: { profileId, version },
     agentType,
     modelOverride: modelOverride || null,
-    subconsciousMode,
     taskSet: {
       id: taskSetId,
       tasks: taskIds.map((taskId) => ({ taskId })),
@@ -804,8 +756,6 @@ function prepareTrial(args) {
   const trialPaths = buildBenchmarkTrialPaths(runtimeRoot, runId, trialId, trialAgentName, trialAgentId);
   const benchmarkBackendUrl = defaultBenchmarkBackendUrl(process.env);
   const benchmarkBackendPort = defaultBenchmarkBackendPort(process.env);
-  const subconsciousEventUrl = benchmarkSubconsciousEventUrl(process.env);
-  const subconsciousInvokeUrl = benchmarkSubconsciousInvokeUrl(process.env);
   ensureCleanPath(trialPaths.trialRoot);
   ensureCleanPath(trialPaths.v1Paths.homeDir);
   mkdirSync(trialPaths.trialRoot, { recursive: true });
@@ -819,15 +769,12 @@ function prepareTrial(args) {
     '--type', run.agentType === 'codex' ? 'codex' : 'claude',
     '--home', trialPaths.homesRoot,
     '--agent-id', trialAgentId,
-    '--subconscious-enabled', profile.subconsciousDefaults.enabled ? 'true' : 'false',
   ], {
     encoding: 'utf-8',
     env: {
       ...process.env,
       AGENT_CHAT_API: benchmarkBackendUrl,
       AGENT_CHAT_BACKEND_PORT: String(benchmarkBackendPort),
-      AGENTCHAT_SUBCONSCIOUS_EVENT_URL: subconsciousEventUrl,
-      AGENTCHAT_SUBCONSCIOUS_INVOKE_URL: subconsciousInvokeUrl,
     },
   }).trim();
   const provision = JSON.parse(provisionJson);
@@ -854,7 +801,6 @@ function prepareTrial(args) {
     },
     agentType: run.agentType,
     modelOverride: run.modelOverride || null,
-    subconsciousMode: run.subconsciousMode || 'profile-default',
     agentName: trialAgentName,
     agentId: trialAgentId,
     agentHomePath: trialPaths.v1Paths.homeDir,
@@ -878,9 +824,6 @@ function prepareTrial(args) {
       agentManifestSnapshot: path.join(trialPaths.artifactsDir, 'agent-manifest.json'),
       logsDir: trialPaths.logsDir,
       taskOutputDir: trialPaths.taskOutputDir,
-      lettaStatePath: path.join(trialPaths.v1Paths.stateDir, 'letta.json'),
-      subconsciousRuntimePath: path.join(trialPaths.v1Paths.stateDir, 'subconscious', 'runtime.json'),
-      subconsciousMemoryPath: path.join(trialPaths.v1Paths.stateDir, 'subconscious', 'memory.json'),
     },
     execution: {
       mode: 'host-v1-home-scaffold',
@@ -894,16 +837,12 @@ function prepareTrial(args) {
           AGENT_CHAT_RUNTIME_DIR: path.resolve(runtimeRoot),
           AGENT_CHAT_API: benchmarkBackendUrl,
           AGENT_CHAT_BACKEND_PORT: String(benchmarkBackendPort),
-          AGENTCHAT_SUBCONSCIOUS_EVENT_URL: subconsciousEventUrl,
-          AGENTCHAT_SUBCONSCIOUS_INVOKE_URL: subconsciousInvokeUrl,
         },
       },
       notes: 'Batch 1 scaffold only. No live agent launch or benchmark task execution performed.',
     },
     provision: {
       manifestPath: provision.manifestPath,
-      lettaPath: provision.lettaPath,
-      subconsciousRuntime: provision.subconsciousRuntime || null,
     },
   };
   const errors = validateBenchmarkTrial(trial);

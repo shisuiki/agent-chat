@@ -16,7 +16,6 @@
         "lib/alert-store.js",
         "lib/supervisor-",
         "lib/task-",
-        "lib/upstream-claude-subconscious.js",
         "remote/"
       ]
     },
@@ -68,8 +67,6 @@
         { "method": "POST", "path": "/api/agents/:name/projects/import", "owner": "backend.proxy.agent-projects" },
         { "method": "POST", "path": "/api/agents/:name/projects/remove", "owner": "backend.proxy.agent-projects" },
         { "method": "POST", "path": "/api/agents/:name/workspace/migrate-entry-files", "owner": "backend.proxy.agent-projects" },
-        { "method": "PATCH", "path": "/api/agents/:name/subconscious-guidance", "owner": "backend.proxy.subconscious" },
-        { "method": "PATCH", "path": "/api/agents/:name/subconscious-runtime", "owner": "backend.proxy.subconscious" },
         { "method": "POST", "path": "/api/agents/:name/offline", "owner": "backend.proxy.agents" },
         { "method": "POST", "path": "/api/agents/:name/down", "owner": "dashboard.agent-control" },
         { "method": "DELETE", "path": "/api/agents/:name", "owner": "backend.proxy.agents" },
@@ -84,10 +81,6 @@
     },
     "lib/dashboard/proxy-routes.js": {
       "mutationRoutes": [
-        { "method": "POST", "path": "/api/subconscious/upstream/bootstrap/:name", "owner": "backend.proxy.subconscious" },
-        { "method": "POST", "path": "/api/subconscious/upstream/session-start/:name", "owner": "backend.proxy.subconscious" },
-        { "method": "POST", "path": "/api/subconscious/upstream/user-prompt/:name", "owner": "backend.proxy.subconscious" },
-        { "method": "POST", "path": "/api/subconscious/upstream/pretool/:name", "owner": "backend.proxy.subconscious" },
         { "method": "POST", "path": "/api/tasks", "owner": "backend.proxy.tasks" },
         { "method": "PATCH", "path": "/api/tasks/:id", "owner": "backend.proxy.tasks" },
         { "method": "DELETE", "path": "/api/tasks/:id", "owner": "backend.proxy.tasks" },
@@ -106,7 +99,6 @@
     "backend-v2.js": {
       "statefulGetMarkers": [
         "refreshServerLiveness()",
-        "resolveSubconsciousState(",
         "saveCursors()",
         "markAgentInboxChecked(",
         "advanceGroupCursor(",
@@ -118,7 +110,6 @@
         { "method": "GET", "path": "/api/servers", "owner": "server-runtime.liveness-read", "auth": "global-api-auth-only" },
         { "method": "GET", "path": "/api/agents", "owner": "agent-runtime.liveness-read", "auth": "global-api-auth-only" },
         { "method": "GET", "path": "/api/agents/:name", "owner": "agent-runtime.liveness-read", "auth": "global-api-auth-only" },
-        { "method": "GET", "path": "/api/subconscious/detail/:name", "owner": "subconscious.read-through-state", "auth": "global-api-auth-only" },
         { "method": "GET", "path": "/api/inbox/:agent", "owner": "inbox.agent-read-ack", "auth": "agent-token" },
         { "method": "GET", "path": "/api/groups/:name/messages", "owner": "groups.member-read-ack", "auth": "agent-credential" }
       ],
@@ -141,13 +132,6 @@
         { "method": "POST", "path": "/api/agents/:name/runtime", "owner": "agent-runtime.self-report", "auth": "agent-token" },
         { "method": "POST", "path": "/api/runtime/compact", "owner": "operator.runtime-control", "auth": "bearer" },
         { "method": "POST", "path": "/api/runtime/push-delivered", "owner": "delivery.local-ack", "auth": "local-only" },
-        { "method": "POST", "path": "/api/subconscious/events", "owner": "subconscious.event-ingest", "auth": "subconscious-event-token-or-local" },
-        { "method": "POST", "path": "/api/subconscious/upstream/bootstrap/:name", "owner": "subconscious.runtime-upstream", "auth": "global-api-auth-only" },
-        { "method": "POST", "path": "/api/subconscious/upstream/session-start/:name", "owner": "subconscious.runtime-upstream", "auth": "global-api-auth-only" },
-        { "method": "POST", "path": "/api/subconscious/upstream/user-prompt/:name", "owner": "subconscious.runtime-upstream", "auth": "global-api-auth-only" },
-        { "method": "POST", "path": "/api/subconscious/upstream/pretool/:name", "owner": "subconscious.runtime-upstream", "auth": "global-api-auth-only" },
-        { "method": "POST", "path": "/api/subconscious/upstream/stop/:name", "owner": "subconscious.runtime-upstream", "auth": "global-api-auth-only" },
-        { "method": "POST", "path": "/api/subconscious/runtime/invoke/:name", "owner": "subconscious.runtime-upstream", "auth": "global-api-auth-only" },
         { "method": "POST", "path": "/api/tasks", "owner": "task-store.operator", "auth": "bearer" },
         { "method": "PATCH", "path": "/api/tasks/:id", "owner": "task-store.operator", "auth": "bearer" },
         { "method": "PATCH", "path": "/api/tasks/:id/execution", "owner": "task-store.assignee", "auth": "agent-token" },

@@ -39,7 +39,6 @@ _resolve_script_dir() {
 SCRIPT_DIR="$(_resolve_script_dir)"
 BASE_DIR="$(dirname "$SCRIPT_DIR")"
 DATA_DIR=""
-SUBCONSCIOUS_SETUP_SCRIPT="$BASE_DIR/scripts/configure-v1-subconscious.js"
 
 # Load .env if present
 ENV_FILE="$BASE_DIR/.env"
@@ -338,7 +337,6 @@ register_backend_agent() {
     AGENT_HOME_DIR="${SAVED_HOME_DIR:-}" \
     AGENT_WORKDIR="${SAVED_WORKDIR:-}" \
     AGENT_STATE_DIR="${SAVED_STATE_DIR:-}" \
-    SUBCONSCIOUS_ENABLED="${SAVED_SUBCONSCIOUS_ENABLED:-}" \
     python3 - <<'PY'
 import json
 import os
@@ -350,14 +348,6 @@ def parse_int(text):
         return n if n > 0 else None
     except Exception:
         return None
-
-def parse_bool(text):
-    t = str(text or "").strip().lower()
-    if t in ("1", "true", "yes", "on"):
-        return True
-    if t in ("0", "false", "no", "off"):
-        return False
-    return None
 
 def parse_abs(text):
     value = str(text or "").strip()
@@ -393,10 +383,6 @@ if workdir:
     payload["workdir"] = workdir
 if state_dir:
     payload["stateDir"] = state_dir
-
-subconscious_enabled = parse_bool(os.environ.get("SUBCONSCIOUS_ENABLED", ""))
-if subconscious_enabled is not None:
-    payload["subconsciousEnabled"] = subconscious_enabled
 
 print(json.dumps(payload))
 PY
@@ -591,7 +577,6 @@ SAVED_AGENT_ID=""
 SAVED_HOME_DIR=""
 SAVED_WORKDIR=""
 SAVED_STATE_DIR=""
-SAVED_SUBCONSCIOUS_ENABLED=""
 SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK=""
 SAVED_RUNTIME_PROFILE_PRIMARY_MODEL=""
 SAVED_RUNTIME_PROFILE_PRIMARY_EXTRA_ARGS=""
@@ -614,7 +599,6 @@ if [ -f "$META_FILE" ]; then
   SAVED_HOME_DIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('homeDir',''))" 2>/dev/null || true)
   SAVED_WORKDIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('workdir',''))" 2>/dev/null || true)
   SAVED_STATE_DIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('stateDir',''))" 2>/dev/null || true)
-  SAVED_SUBCONSCIOUS_ENABLED=$(python3 -c "import json; d=json.load(open('$META_FILE')); print('1' if d.get('subconsciousEnabled') is True else ('0' if d.get('subconsciousEnabled') is False else ''))" 2>/dev/null || true)
   SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('framework')) or '')" 2>/dev/null || true)
   SAVED_RUNTIME_PROFILE_PRIMARY_MODEL=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('model')) or '')" 2>/dev/null || true)
   SAVED_RUNTIME_PROFILE_PRIMARY_EXTRA_ARGS=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('extraArgs')) or '')" 2>/dev/null || true)
@@ -627,10 +611,6 @@ if [ -f "$META_FILE" ]; then
   SAVED_RUNTIME_PROFILE_SUPERVISOR_EXTRA_ARGS=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('extraArgs')) or '')" 2>/dev/null || true)
   SAVED_RUNTIME_PROFILE_PRIMARY_JSON=$(python3 -c "import json; d=json.load(open('$META_FILE')); v=((d.get('runtimeProfile') or {}).get('primary')); print(json.dumps(v, separators=(',',':')) if isinstance(v, dict) else '')" 2>/dev/null || true)
   SAVED_RUNTIME_PROFILE_SUPERVISOR_JSON=$(python3 -c "import json; d=json.load(open('$META_FILE')); v=((d.get('runtimeProfile') or {}).get('supervisor')); print(json.dumps(v, separators=(',',':')) if isinstance(v, dict) else '')" 2>/dev/null || true)
-fi
-
-if [ -z "${SAVED_SUBCONSCIOUS_ENABLED:-}" ] && [ -n "${SAVED_HOME_DIR:-}" ] && [ -f "${SAVED_HOME_DIR}/agent.json" ]; then
-  SAVED_SUBCONSCIOUS_ENABLED=$(python3 -c "import json; d=json.load(open('${SAVED_HOME_DIR}/agent.json')); print('1' if d.get('subconsciousEnabled') is True else ('0' if d.get('subconsciousEnabled') is False else ''))" 2>/dev/null || true)
 fi
 
 # Apply defaults from meta
@@ -1713,82 +1693,6 @@ if [[ "${SAVED_AGENT_MODEL_VERSION:-}" == 1* ]] && [ -n "${SAVED_HOME_DIR:-}" ] 
   IS_V1_AGENT=1
 fi
 
-V1_SUBCONSCIOUS_ENABLED="0"
-V1_SUBCONSCIOUS_PLUGIN_ROOT=""
-V1_SUBCONSCIOUS_SETTINGS_PATH=""
-V1_SUBCONSCIOUS_LETTA_PATH=""
-V1_SUBCONSCIOUS_LETTA_AGENT_ID=""
-V1_SUBCONSCIOUS_EVENT_URL=""
-V1_SUBCONSCIOUS_INVOKE_URL=""
-
-configure_v1_subconscious() {
-  [ "$IS_V1_AGENT" = "1" ] || return 0
-  [ "$TYPE" = "claude" ] || return 0
-  [ -f "$SUBCONSCIOUS_SETUP_SCRIPT" ] || {
-    echo "Warning: missing subconscious setup script: $SUBCONSCIOUS_SETUP_SCRIPT" >&2
-    return 0
-  }
-
-  local enabled_flag event_url setup_json
-  enabled_flag="true"
-  if [ "${SAVED_SUBCONSCIOUS_ENABLED:-}" = "0" ]; then
-    enabled_flag="false"
-  fi
-  event_url="${AGENTCHAT_SUBCONSCIOUS_EVENT_URL:-$BACKEND_URL/api/subconscious/events}"
-
-  if ! setup_json="$(
-    AGENTCHAT_SUBCONSCIOUS_EVENT_URL="$event_url" \
-      node "$SUBCONSCIOUS_SETUP_SCRIPT" \
-        --agent-name "$NAME" \
-        --agent-id "${SAVED_AGENT_ID:-$NAME}" \
-        --workdir "$SAVED_WORKDIR" \
-        --state-dir "$SAVED_STATE_DIR" \
-        --enabled "$enabled_flag" \
-        --event-url "$event_url" 2>/dev/null
-  )"; then
-    echo "Warning: subconscious setup failed for '$NAME'; continuing without hook wiring." >&2
-    return 0
-  fi
-
-  [ -n "$setup_json" ] || {
-    echo "Warning: subconscious setup returned empty response for '$NAME'." >&2
-    return 0
-  }
-
-  eval "$(
-    SETUP_JSON="$setup_json" python3 - <<'PY' 2>/dev/null || true
-import json
-import os
-import shlex
-
-raw = os.environ.get("SETUP_JSON", "")
-try:
-    data = json.loads(raw)
-except Exception:
-    raise SystemExit(0)
-
-def emit(key, value):
-    print(f"{key}={shlex.quote(str(value))}")
-
-emit("V1_SUBCONSCIOUS_ENABLED", "1" if data.get("enabled") is True else "0")
-emit("V1_SUBCONSCIOUS_PLUGIN_ROOT", data.get("pluginRoot") or "")
-emit("V1_SUBCONSCIOUS_SETTINGS_PATH", data.get("settingsPath") or "")
-emit("V1_SUBCONSCIOUS_LETTA_PATH", data.get("lettaPath") or "")
-emit("V1_SUBCONSCIOUS_LETTA_AGENT_ID", data.get("lettaAgentId") or "")
-emit("V1_SUBCONSCIOUS_EVENT_URL", data.get("eventUrl") or "")
-emit("V1_SUBCONSCIOUS_INVOKE_URL", data.get("invokeUrl") or "")
-PY
-  )"
-
-  if [ "$V1_SUBCONSCIOUS_ENABLED" = "1" ]; then
-    echo "  Subconscious hooks: enabled ($V1_SUBCONSCIOUS_SETTINGS_PATH)"
-  else
-    echo "  Subconscious hooks: disabled by metadata"
-  fi
-}
-
-configure_v1_subconscious
-
 LAUNCH_ENV_FILE="$AGENT_DATA/launch-env.sh"
 : > "$LAUNCH_ENV_FILE"
 chmod 600 "$LAUNCH_ENV_FILE"
@@ -1829,15 +1733,6 @@ fi
 if [ "$IS_V1_AGENT" = "1" ]; then
   write_launch_env "AGENTCHAT_AGENT_ID" "${SAVED_AGENT_ID:-}"
   write_launch_env "AGENTCHAT_AGENT_STATE_DIR" "$SAVED_STATE_DIR"
-  write_launch_env "AGENTCHAT_LETTA_STATE_FILE" "$V1_SUBCONSCIOUS_LETTA_PATH"
-  write_launch_env "AGENTCHAT_SUBCONSCIOUS_EVENT_URL" "$V1_SUBCONSCIOUS_EVENT_URL"
-  write_launch_env "AGENTCHAT_SUBCONSCIOUS_INVOKE_URL" "$V1_SUBCONSCIOUS_INVOKE_URL"
-  if [ "$V1_SUBCONSCIOUS_ENABLED" = "1" ]; then
-    write_launch_env "AGENTCHAT_SUBCONSCIOUS_ENABLED" "1"
-    write_launch_env "LETTA_AGENT_ID" "$V1_SUBCONSCIOUS_LETTA_AGENT_ID"
-  else
-    write_launch_env "AGENTCHAT_SUBCONSCIOUS_ENABLED" "0"
-  fi
 fi
 
 # ── Build init prompt for fresh starts ────────────────────────────────

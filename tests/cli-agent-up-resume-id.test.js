@@ -65,7 +65,6 @@ mkdirSync(workdir, { recursive: true });
 writeFileSync(agentJsonPath, JSON.stringify({ name, id: agentId, type, workdir, stateDir }, null, 2));
 process.stdout.write(JSON.stringify({
   paths: { homeDir, stateDir, workdir, agentId, agentJsonPath },
-  subconsciousEnabled: false,
 }));
 `);
 

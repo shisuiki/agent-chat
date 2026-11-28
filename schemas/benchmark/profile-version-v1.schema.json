@@ -11,7 +11,6 @@
     "agentRuntime",
     "docsBundle",
     "configBundle",
-    "subconsciousDefaults",
     "metadata"
   ],
   "properties": {
@@ -43,15 +42,6 @@
         "claudeSettingsTemplate": { "type": ["string", "null"] },
         "mcpTemplate": { "type": ["string", "null"] },
         "hooksRuntimeDefaults": { "type": "object" }
-      }
-    },
-    "subconsciousDefaults": {
-      "type": "object",
-      "required": ["enabled", "runtimeContractDefaults", "memoryMode"],
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "runtimeContractDefaults": { "type": "object" },
-        "memoryMode": { "type": "object" }
       }
     },
     "metadata": { "type": "object" }

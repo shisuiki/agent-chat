@@ -31,7 +31,6 @@
     },
     "agentType": { "type": "string" },
     "modelOverride": { "type": ["string", "null"] },
-    "subconsciousMode": { "type": "string" },
     "taskSet": {
       "type": "object",
       "required": ["id", "tasks"],

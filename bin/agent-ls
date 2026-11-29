@@ -49,6 +49,7 @@ Usage: agent-ls [--all|-a]
 
 Scope:
   Lists tmux sessions on the current runtime host.
+  Codex agents started with --transport app-server are listed while their host runs.
   --all also includes down agents from local metadata and the backend registry.
 
 Options:
@@ -133,6 +134,41 @@ for pid in $MCP_PIDS; do
   fi
 done
 
+# App-server host agents (no tmux session): "name<TAB>stateDir" from local metadata.
+HOST_AGENTS_FILE=$(_mktmp)
+if [ -d "$DATA_DIR" ]; then
+  DATA_DIR="$DATA_DIR" HOME_ROOT="${AGENTCHAT_HOMEDIR:-$HOME/.agentchat}" python3 - <<'PY' > "$HOST_AGENTS_FILE" 2>/dev/null || true
+import json
+import os
+
+data_dir = os.environ["DATA_DIR"]
+home_root = os.environ["HOME_ROOT"]
+for name in sorted(os.listdir(data_dir)):
+    meta_file = os.path.join(data_dir, name, "meta.json")
+    try:
+        with open(meta_file) as handle:
+            meta = json.load(handle)
+    except Exception:
+        continue
+    if meta.get("transport") != "app-server":
+        continue
+    state_dir = meta.get("stateDir") or os.path.join(home_root, "agents", f"agent_{name}", "state")
+    print(f"{name}\t{state_dir}")
+PY
+fi
+
+pid_file_alive() {
+  local pid pattern="$2"
+  pid="$(tr -d '[:space:]' < "$1" 2>/dev/null || true)"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  ps -o command= -p "$pid" 2>/dev/null | grep -q "$pattern"
+}
+
+host_state_dir_for() {
+  awk -F'\t' -v n="$1" '$1==n {print $2; exit}' "$HOST_AGENTS_FILE" 2>/dev/null
+}
+
 # Collect all agent names: "name status" per line
 # Use activeNow from backend to distinguish active vs idle tmux sessions
 for sess in $SESSIONS; do
@@ -145,6 +181,20 @@ for sess in $SESSIONS; do
     echo "$sess unknown" >> "$AGENTS_FILE"
   fi
 done
+
+while IFS="$(printf '\t')" read -r host_name host_state_dir; do
+  [ -n "$host_name" ] || continue
+  grep -q "^${host_name} " "$AGENTS_FILE" 2>/dev/null && continue
+  pid_file_alive "$host_state_dir/host.pid" 'agent-host\.js' || continue
+  active_now=$(awk -F'|' -v n="$host_name" '$1==n {print $2; exit}' "$ACTIVE_MAP_FILE" 2>/dev/null)
+  if [ "$active_now" = "1" ]; then
+    echo "$host_name active" >> "$AGENTS_FILE"
+  elif [ "$active_now" = "0" ]; then
+    echo "$host_name idle" >> "$AGENTS_FILE"
+  else
+    echo "$host_name unknown" >> "$AGENTS_FILE"
+  fi
+done < "$HOST_AGENTS_FILE"
 
 if [ "$SHOW_ALL" = true ]; then
   if [ -d "$DATA_DIR" ]; then
@@ -172,8 +222,8 @@ if [ ! -s "$AGENTS_FILE" ]; then
 fi
 
 # Print header
-printf "%-20s %-8s %-8s %-20s %-10s %-5s %-10s %s\n" "NAME" "STATUS" "TYPE" "MODEL" "KNOWN" "MCP" "RESUME" "PATH"
-printf "%-20s %-8s %-8s %-20s %-10s %-5s %-10s %s\n" "----" "------" "----" "-----" "----------" "---" "------" "----"
+printf "%-20s %-8s %-8s %-10s %-20s %-10s %-5s %-10s %s\n" "NAME" "STATUS" "TYPE" "TRANSPORT" "MODEL" "KNOWN" "MCP" "RESUME" "PATH"
+printf "%-20s %-8s %-8s %-10s %-20s %-10s %-5s %-10s %s\n" "----" "------" "----" "---------" "-----" "----------" "---" "------" "----"
 
 # Sort and print
 sort "$AGENTS_FILE" | while IFS=' ' read -r name status; do
@@ -183,6 +233,12 @@ sort "$AGENTS_FILE" | while IFS=' ' read -r name status; do
   type="-"
   if [ -f "$DATA_DIR/$name/meta.json" ]; then
     type=$(python3 -c "import json; print(json.load(open('$DATA_DIR/$name/meta.json')).get('type','-'))" 2>/dev/null || echo "-")
+  fi
+
+  # Transport from meta.json (tmux unless started with --transport app-server)
+  transport="-"
+  if [ -f "$DATA_DIR/$name/meta.json" ]; then
+    transport=$(python3 -c "import json; print(json.load(open('$DATA_DIR/$name/meta.json')).get('transport') or 'tmux')" 2>/dev/null || echo "-")
   fi
 
   # Model from meta.json
@@ -199,6 +255,12 @@ sort "$AGENTS_FILE" | while IFS=' ' read -r name status; do
   mcp="-"
   [ "$status" != "down" ] && mcp="no"
   grep -qx "$name" "$MCP_SESSIONS_FILE" 2>/dev/null && mcp="yes"
+  # App-server agents have no pane tty; their MCP server writes a pid file in the state dir.
+  host_state_dir="$(host_state_dir_for "$name")"
+  if [ -n "$host_state_dir" ] && [ "$status" != "down" ]; then
+    mcp="no"
+    pid_file_alive "$host_state_dir/mcp-server.pid" 'mcp-server' && mcp="yes"
+  fi
 
   # Resume ID
   resume="-"
@@ -214,10 +276,10 @@ sort "$AGENTS_FILE" | while IFS=' ' read -r name status; do
 
   # Color: active=default, idle=yellow, down=dimmed
   if [ "$status" = "down" ]; then
-    printf "\033[2m%-20s %-8s %-8s %-20s %-10s %-5s %-10s %s\033[0m\n" "$name" "$status" "$type" "$model" "$reg" "$mcp" "$resume" "$path_val"
+    printf "\033[2m%-20s %-8s %-8s %-10s %-20s %-10s %-5s %-10s %s\033[0m\n" "$name" "$status" "$type" "$transport" "$model" "$reg" "$mcp" "$resume" "$path_val"
   elif [ "$status" = "idle" ]; then
-    printf "\033[33m%-20s %-8s %-8s %-20s %-10s %-5s %-10s %s\033[0m\n" "$name" "$status" "$type" "$model" "$reg" "$mcp" "$resume" "$path_val"
+    printf "\033[33m%-20s %-8s %-8s %-10s %-20s %-10s %-5s %-10s %s\033[0m\n" "$name" "$status" "$type" "$transport" "$model" "$reg" "$mcp" "$resume" "$path_val"
   else
-    printf "%-20s %-8s %-8s %-20s %-10s %-5s %-10s %s\n" "$name" "$status" "$type" "$model" "$reg" "$mcp" "$resume" "$path_val"
+    printf "%-20s %-8s %-8s %-10s %-20s %-10s %-5s %-10s %s\n" "$name" "$status" "$type" "$transport" "$model" "$reg" "$mcp" "$resume" "$path_val"
   fi
 done

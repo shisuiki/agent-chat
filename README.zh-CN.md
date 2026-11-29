@@ -319,6 +319,22 @@ agentchat maintain --dry-run
 | `/alerts` | 告警面板 |
 | `/config` | Agent 和预设配置 |
 
+### Codex app-server 传输
+
+默认传输仍是 tmux。Codex agent 也可以不用 pane 运行：
+
+```bash
+agentchat up budget "$HOME/work/budget" codex --transport app-server
+```
+
+它会启动一个后台 host（`scripts/agent-host.js`），由 host 拉起 `codex app-server`、恢复该 agent 的线程（`data/agents/<name>/resume-id`），并把每条推送通知作为真实的 turn 投递；agent 仍通过 agent-chat MCP 工具读信和回复。状态目录（`host.sock`、`host.pid`、`host.log`）在 `${AGENTCHAT_HOMEDIR:-~/.agentchat}/agents/agent_<name>/state`。在终端接管对话（同一线程不要同时运行两端）：
+
+```bash
+agentchat down budget                       # turn 运行中会拒绝；会打印 resume id
+codex resume <id>                           # 在终端里继续同一线程
+agentchat up budget --transport app-server  # 退出 codex 后交还给 host
+```
+
 ## 开发
 
 安装依赖：

@@ -24,7 +24,7 @@
       "helpAssertions": [
         {
           "command": "up",
-          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity"]
+          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity", "--transport", "app-server (codex only)"]
         },
         {
           "command": "register-tmux",
@@ -44,7 +44,7 @@
         },
         {
           "command": "down",
-          "mustContain": ["Stops a tmux session on the current runtime host only.", "backend is used for name resolution"]
+          "mustContain": ["Stops a tmux session on the current runtime host only.", "backend is used for name resolution", "control socket"]
         }
       ]
     },

@@ -1,6 +1,7 @@
 import { execFileSync, execFile } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { createHash } from 'crypto';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -19,6 +20,13 @@ let killProcessImpl = (pid, signal) => process.kill(pid, signal);
 let fetchImpl = (...args) => fetch(...args);
 let EventSourceImpl = EventSource;
 let tmuxBinOverride = null;
+let hostRequestImpl = (socketPath, payload) => hostSocketRequest(socketPath, payload);
+let hostSocketExistsImpl = (socketPath) => existsSync(socketPath);
+
+// Agents whose backend record carries this transport run under a per-agent
+// codex app-server host (scripts/agent-host.js) instead of a tmux pane.
+const HOST_TRANSPORT = 'codex-app-server';
+const HOST_REQUEST_TIMEOUT_MS = Number.parseInt(process.env.PUSH_RELAY_HOST_TIMEOUT_MS || '5000', 10);
 
 const PUSH_RELAY_MODE = (process.env.PUSH_RELAY_MODE || 'local').trim().toLowerCase();
 const PUSH_RELAY_REMOTE_MODE = PUSH_RELAY_MODE === 'remote';
@@ -528,9 +536,17 @@ async function sendOfflineNotice(reason = 'push-relay-shutdown') {
   }
 }
 
-function mcpPidFilePath(agentName) {
+function agentStateDirPath(agentName) {
   const homeRoot = (process.env.AGENTCHAT_HOMEDIR || '').trim() || path.join(os.homedir(), '.agentchat');
-  return path.join(homeRoot, 'agents', `agent_${agentName}`, 'state', 'mcp-server.pid');
+  return path.join(homeRoot, 'agents', `agent_${agentName}`, 'state');
+}
+
+function mcpPidFilePath(agentName) {
+  return path.join(agentStateDirPath(agentName), 'mcp-server.pid');
+}
+
+function hostSocketPath(agentName) {
+  return path.join(agentStateDirPath(agentName), 'host.sock');
 }
 
 function parseMcpPid(raw) {
@@ -596,6 +612,9 @@ function isMcpAliveByPidFile(agentName) {
 function collectMcpSessions() {
   const matched = new Set();
   for (const agentName of localAgents) {
+    if (isMcpAliveByPidFile(agentName)) matched.add(agentName);
+  }
+  for (const agentName of listRoutableHostAgents()) {
     if (isMcpAliveByPidFile(agentName)) matched.add(agentName);
   }
   return matched;
@@ -738,6 +757,182 @@ function attemptTmuxDelivery(target, payload) {
   }
 }
 
+// ── codex app-server host transport ───────────────────────────────────
+function hostSocketRequest(socketPath, payload, timeoutMs = HOST_REQUEST_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(socketPath);
+    let buffer = '';
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => finish(new Error(`host socket timeout after ${timeoutMs}ms`)), timeoutMs);
+    socket.setEncoding('utf-8');
+    socket.on('connect', () => socket.write(`${JSON.stringify(payload)}\n`));
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      const idx = buffer.indexOf('\n');
+      if (idx < 0) return;
+      try {
+        finish(null, JSON.parse(buffer.slice(0, idx)));
+      } catch (error) {
+        finish(error);
+      }
+    });
+    socket.on('error', (error) => finish(error));
+    socket.on('close', () => finish(new Error('host socket closed without response')));
+  });
+}
+function isHostTransportRecord(record) {
+  return record?.transport === HOST_TRANSPORT;
+}
+
+function isHostTransportAgent(agentName) {
+  return Boolean(agentName) && isHostTransportRecord(agentsByName.get(agentName));
+}
+
+function evaluateHostRouting(agentName, registered) {
+  const target = hostSocketPath(agentName);
+  const agentServer = normalizeServer(registered?.server);
+  const matchesThisRelay = !agentServer || serversEquivalent(agentServer, SERVER_ID, {
+    localServerId: SERVER_ID,
+    includeLegacyLocal: !PUSH_RELAY_REMOTE_MODE,
+  });
+  if (!matchesThisRelay) return { ok: false, reason: 'server-mismatch', server: agentServer, target, transport: HOST_TRANSPORT };
+  if (!hostSocketExistsImpl(target)) return { ok: false, reason: 'host-socket-missing', server: agentServer, target, transport: HOST_TRANSPORT };
+  return { ok: true, reason: 'ok', server: agentServer, target, transport: HOST_TRANSPORT };
+}
+
+function listRoutableHostAgents() {
+  const names = [];
+  for (const [name, record] of agentsByName) {
+    if (isHostTransportRecord(record) && evaluateHostRouting(name, record).ok) names.push(name);
+  }
+  return names;
+}
+
+async function readHostStatus(socketPath) {
+  try {
+    const status = await hostRequestImpl(socketPath, { op: 'status' });
+    return status && status.ok === true ? status : null;
+  } catch {
+    return null;
+  }
+}
+
+async function attemptHostDelivery(socketPath, payload, priority) {
+  try {
+    const result = await hostRequestImpl(socketPath, {
+      op: 'deliver',
+      text: sanitizeForDisplay(payload),
+      priority,
+    });
+    if (result?.ok === true) {
+      return { ok: true, partial: false, stage: typeof result.action === 'string' ? result.action : 'accepted', fallbackTarget: null };
+    }
+    console.error(`[push-relay] host rejected delivery via ${socketPath}: ${result?.error || 'unknown error'}`);
+    return { ok: false, partial: false, stage: 'host-rejected', fallbackTarget: null };
+  } catch (error) {
+    console.error(`[push-relay] host delivery failed via ${socketPath}: ${error.message}`);
+    return { ok: false, partial: false, stage: 'host-unreachable', fallbackTarget: null };
+  }
+}
+
+function recordHostDeliveryOutcome(agentName, msg, target, dedupeKey, delivery, { path: deliveryPath, queuedAt = null, server = null } = {}) {
+  const now = Date.now();
+  const held = queuedAt ? { queuedAt, context: { transport: HOST_TRANSPORT, hostAction: delivery.stage, heldMs: now - queuedAt } } : null;
+  if (delivery.ok) {
+    markDelivered(dedupeKey);
+    void recordDeliveryEvent({
+      type: 'relay.delivered',
+      ...messageEventFields(agentName, msg, target, {
+        deliveredAt: now,
+        path: deliveryPath,
+        ...(held || { context: { transport: HOST_TRANSPORT, hostAction: delivery.stage } }),
+      }),
+    });
+    console.log(`[push-relay] delivered ${held ? 'queued ' : ''}${msg.id} -> ${agentName} via app-server host (${delivery.stage})`);
+    return;
+  }
+  releaseDeliveryClaim(dedupeKey);
+  void recordDeliveryEvent({
+    type: 'relay.delivery_failed',
+    ...messageEventFields(agentName, msg, target, {
+      ...(queuedAt ? { queuedAt } : {}),
+      reason: 'host-deliver-failed',
+      path: deliveryPath,
+      context: { transport: HOST_TRANSPORT, stage: delivery.stage },
+    }),
+  });
+  logDeliverySkip(agentName, msg, 'host-deliver-failed', { server, target, note: `stage=${delivery.stage || 'unknown'}` });
+}
+
+async function handleHostMessage(agentName, msg, route, dedupeKey) {
+  const target = route.target;
+  const priority = normalizeRelayPriority(msg);
+  try {
+    if (priority !== 'urgent') {
+      // Idle gate from the host's own turn state; keep FIFO behind anything already held.
+      const status = await readHostStatus(target);
+      const backlog = relayQueue.get(agentName)?.length || 0;
+      if (!status || status.state !== 'idle' || backlog > 0) {
+        const notification = await buildNotification(agentName, msg);
+        if (!relayQueue.has(agentName)) relayQueue.set(agentName, []);
+        const queuedAt = Date.now();
+        relayQueue.get(agentName).push({ msg, notification, target, dedupeKey, queuedAt, transport: HOST_TRANSPORT });
+        const reason = !status ? 'host-status-unavailable' : (status.state !== 'idle' ? 'agent-active' : 'host-backlog');
+        void recordDeliveryEvent({
+          type: 'relay.held',
+          ...messageEventFields(agentName, msg, target, { reason, queuedAt, context: { transport: HOST_TRANSPORT } }),
+        });
+        console.log(`[push-relay] queued ${msg.id} -> ${agentName} (${reason}, priority=${priority}, transport=${HOST_TRANSPORT})`);
+        return;
+      }
+    }
+    const notification = await buildNotification(agentName, msg);
+    const delivery = await attemptHostDelivery(target, notification, priority);
+    recordHostDeliveryOutcome(agentName, msg, target, dedupeKey, delivery, { path: 'direct', server: route.server });
+  } catch (error) {
+    releaseDeliveryClaim(dedupeKey);
+    throw error;
+  }
+}
+
+const hostDrainInFlight = new Set();
+
+async function drainHostRelayQueue(agentName) {
+  if (hostDrainInFlight.has(agentName)) return;
+  hostDrainInFlight.add(agentName);
+  try {
+    const head = relayQueue.get(agentName)?.[0];
+    if (!head) return;
+    const status = await readHostStatus(head.target);
+    if (!status || status.state !== 'idle') return; // keep holding
+    const entries = relayQueue.get(agentName) || [];
+    // One notification per idle sample, like the tmux path: the delivered turn makes the host busy.
+    while (entries.length > 0) {
+      const entry = entries.shift();
+      if (delivered.has(entry.dedupeKey)) {
+        releaseDeliveryClaim(entry.dedupeKey);
+        continue;
+      }
+      const delivery = await attemptHostDelivery(entry.target, entry.notification, normalizeRelayPriority(entry.msg));
+      recordHostDeliveryOutcome(agentName, entry.msg, entry.target, entry.dedupeKey, delivery, { path: 'held', queuedAt: entry.queuedAt });
+      break;
+    }
+    if (entries.length === 0 && relayQueue.get(agentName) === entries) relayQueue.delete(agentName);
+  } catch (error) {
+    console.error(`[push-relay] host queue drain failed for ${agentName}: ${error.message}`);
+  } finally {
+    hostDrainInFlight.delete(agentName);
+  }
+}
+
 function logDeliverySkip(agentName, msg, reason, extra = {}) {
   const key = `${agentName}:${reason}`;
   const now = Date.now();
@@ -757,6 +952,7 @@ function logDeliverySkip(agentName, msg, reason, extra = {}) {
 }
 
 function evaluateAgentRouting(agentName) {
+  if (isHostTransportAgent(agentName)) return evaluateHostRouting(agentName, agentsByName.get(agentName));
   if (!localAgents.has(agentName)) return { ok: false, reason: 'local-session-missing', target: `${agentName}:0.0` };
   const registered = agentsByName.get(agentName);
   if (!registered) {
@@ -772,8 +968,10 @@ function evaluateAgentRouting(agentName) {
   return { ok: matchesThisRelay, reason: matchesThisRelay ? 'ok' : 'server-mismatch', server: agentServer, target };
 }
 
+// tmux-pane agents only; app-server host agents are handled via evaluateHostRouting.
 function shouldHandleAgent(agentName) {
   if (!agentName || !localAgents.has(agentName)) return false;
+  if (isHostTransportAgent(agentName)) return false;
   const route = evaluateAgentRouting(agentName);
   return route.ok === true;
 }
@@ -789,10 +987,11 @@ function messageRecipients(msg) {
   return [...recipients];
 }
 
-function shouldHandleDirectMessage(msg) {
+function shouldHandleDirectMessage(msg, agentName = null) {
   // Local Matrix-origin message SSE is a backend notification of work already
   // owned by the dashboard queue; direct local injection would duplicate it.
-  if (!PUSH_RELAY_REMOTE_MODE && msg?.source === 'matrix') return false;
+  // The dashboard queue only knows tmux targets, so app-server host agents stay with the relay.
+  if (!PUSH_RELAY_REMOTE_MODE && msg?.source === 'matrix' && !isHostTransportAgent(agentName)) return false;
   return true;
 }
 
@@ -835,7 +1034,7 @@ async function handleMessage(raw) {
   if (!msg || !msg.id) return;
 
   for (const agentName of messageRecipients(msg)) {
-    if (!shouldHandleDirectMessage(msg)) {
+    if (!shouldHandleDirectMessage(msg, agentName)) {
       void recordDeliveryEvent({
         type: 'relay.local_message_ignored',
         ...messageEventFields(agentName, msg, agentsByName.get(agentName)?.tmux || `${agentName}:0.0`, {
@@ -858,6 +1057,11 @@ async function handleMessage(raw) {
     }
     const dedupeKey = `${msg.id}:${agentName}`;
     if (!claimDelivery(dedupeKey)) continue;
+
+    if (route.transport === HOST_TRANSPORT) {
+      await handleHostMessage(agentName, msg, route, dedupeKey);
+      continue;
+    }
 
     const target = route.target || `${agentName}:0.0`;
 
@@ -933,8 +1137,13 @@ async function handleMessage(raw) {
 
 function drainRelayQueue() {
   const now = Date.now();
+  const hostDrains = [];
   for (const [agentName, entries] of relayQueue) {
     if (entries.length === 0) { relayQueue.delete(agentName); continue; }
+    if (entries[0].transport === HOST_TRANSPORT) {
+      hostDrains.push(drainHostRelayQueue(agentName));
+      continue;
+    }
 
     const { target } = entries[0];
     const metrics = computeActivityMetrics(agentName, target);
@@ -1004,6 +1213,8 @@ function drainRelayQueue() {
       relayQueue.delete(agentName);
     }
   }
+  // tmux entries above are handled synchronously; host entries need a socket round trip.
+  return hostDrains.length > 0 ? Promise.all(hostDrains).then(() => undefined) : undefined;
 }
 
 function connectSse() {
@@ -1096,8 +1307,8 @@ function buildUnreadBackfillMessage(agentName, snapshot, reason) {
 }
 
 async function backfillUnreadInboxNotifications(reason = 'startup') {
-  for (const agentName of [...localAgents]) {
-    if (!shouldHandleAgent(agentName)) continue;
+  for (const agentName of new Set([...localAgents, ...listRoutableHostAgents()])) {
+    if (!shouldHandleAgent(agentName) && !(isHostTransportAgent(agentName) && evaluateAgentRouting(agentName).ok)) continue;
     let snapshot;
     try {
       const res = await api(`/api/inbox/${encodeURIComponent(agentName)}/unread-list?limit=1`);
@@ -1304,6 +1515,9 @@ function resetRelayState() {
   EventSourceImpl = EventSource;
   tmuxBinOverride = null;
   pushToTmuxImpl = pushToTmux;
+  hostRequestImpl = (socketPath, payload) => hostSocketRequest(socketPath, payload);
+  hostSocketExistsImpl = (socketPath) => existsSync(socketPath);
+  hostDrainInFlight.clear();
 }
 
 function seedRelayState({ localAgentNames = [], agents = [], mcpSessions = [] } = {}) {
@@ -1329,6 +1543,8 @@ function setPushRelayTestHooks({
   fetch: overrideFetch,
   EventSource: overrideEventSource,
   tmuxBin: overrideTmuxBin,
+  hostRequest: overrideHostRequest,
+  hostSocketExists: overrideHostSocketExists,
 } = {}) {
   execFileAsyncImpl = typeof overrideExecFileAsync === 'function' ? overrideExecFileAsync : execFileAsync;
   readFileSyncImpl = typeof overrideReadFileSync === 'function' ? overrideReadFileSync : readFileSync;
@@ -1341,6 +1557,12 @@ function setPushRelayTestHooks({
   tmuxBinOverride = typeof overrideTmuxBin === 'string' && overrideTmuxBin.trim()
     ? overrideTmuxBin.trim()
     : null;
+  hostRequestImpl = typeof overrideHostRequest === 'function'
+    ? overrideHostRequest
+    : ((socketPath, payload) => hostSocketRequest(socketPath, payload));
+  hostSocketExistsImpl = typeof overrideHostSocketExists === 'function'
+    ? overrideHostSocketExists
+    : ((socketPath) => existsSync(socketPath));
   mcpSessionCacheAt = 0;
 }
 
@@ -1351,6 +1573,7 @@ export {
   drainRelayQueue,
   evaluateAgentRouting,
   handleMessage,
+  hostSocketPath,
   installPushRelayProcessHandlers,
   main,
   messageRecipients,

@@ -23,8 +23,6 @@ import { promisify } from 'util';
 import os from 'os';
 
 import { BLOCK_PATTERNS as LOCAL_BLOCK_PATTERNS, BLOCK_TIER_HARD, BLOCK_TIER_SOFT, BLOCK_TIER_TRANSIENT } from './lib/blocked-patterns.js';
-import { createTaskGraphStore } from './lib/task-graph.js';
-import { createTaskStore } from './lib/task-store.js';
 import { createAlertStore, RECOVERY_MAP as ALERT_RECOVERY_MAP } from './lib/alert-store.js';
 import {
   authorizeAgentCredential as authorizeAgentCredentialAdapter,
@@ -499,48 +497,6 @@ function mergeHumanMeta(existingValue, nextValue) {
       : existing.owner,
   };
   return out;
-}
-
-function normalizeIsoTimestamp(value) {
-  const raw = normalizeOptionalText(value, 128);
-  if (!raw) return null;
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) return null;
-  return new Date(ms).toISOString();
-}
-
-function normalizeTaskStatus(value) {
-  const raw = normalizeOptionalText(value, 32);
-  if (!raw) return null;
-  const lower = raw.toLowerCase();
-  if (['active', 'waiting', 'blocked', 'done'].includes(lower)) return lower;
-  return null;
-}
-
-function normalizeAgentTask(value, fallbackOwner = null) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const status = normalizeTaskStatus(value.status);
-  if (!status) return null;
-  const owner = normalizeAgentName(value.owner) || normalizeAgentName(fallbackOwner) || normalizeOptionalText(value.owner, 128);
-  const updatedAt = normalizeIsoTimestamp(value.updated_at);
-  const heartbeatAt = normalizeIsoTimestamp(value.heartbeat_at);
-  const waitingReason = normalizeOptionalText(value.waiting_reason, 2000);
-  const waitingUntil = normalizeIsoTimestamp(value.waiting_until);
-  const id = normalizeOptionalText(value.id, 256);
-  if (!id || !owner || !updatedAt || !heartbeatAt) return null;
-  if (status === 'waiting') {
-    if (!waitingReason || !waitingUntil) return null;
-  }
-  return {
-    id,
-    owner,
-    status,
-    updated_at: updatedAt,
-    heartbeat_at: heartbeatAt,
-    waiting_reason: status === 'waiting' ? waitingReason : null,
-    waiting_until: status === 'waiting' ? waitingUntil : null,
-  };
 }
 
 const SHELL_METACHAR_RE = /[;&|`$(){}!\\<>]/;
@@ -1098,14 +1054,8 @@ const unreadMessageIndex = {
 const cursors = loadJsonSync('cursors.json', {});
 const servers = loadJsonSync('servers.json', {});
 const agentRuntime = loadJsonSync('agent_runtime.json', {});
-const taskGraphs = loadJsonSync('task_graphs.json', {});
 const frameworkPresets = loadJsonSync('framework-presets.json', []);
 function saveFrameworkPresets() { return saveJson('framework-presets.json', frameworkPresets); }
-const taskStoreData = loadJsonSync('tasks.json', []);
-const taskStore = createTaskStore({
-  initialData: taskStoreData,
-  save: (data) => saveJson('tasks.json', data),
-});
 const alertStoreData = loadJsonSync('alerts.json', []);
 const alertStore = createAlertStore({
   initialData: alertStoreData,
@@ -1319,7 +1269,6 @@ for (const agent of Object.values(agents)) {
   agent.stateDir = normalizeWorkspacePath(agent.stateDir) || null;
   agent.managedProjects = normalizeManagedProjects(agent.managedProjects);
   agent.human = normalizeHumanMeta(agent.human, { preserveLegacy: true });
-  agent.task = normalizeAgentTask(agent.task, agent.name);
   agent.runtimeProfile = normalizeRuntimeProfile(agent.runtimeProfile);
   agent.kind = inferRecordKind(agent);
   if (agent.kind === 'human') {
@@ -1348,14 +1297,6 @@ for (const agent of Object.values(agents)) {
       const manifest = readV1AgentManifest(manifestPath);
       if (!manifest) continue;
       let changed = false;
-      if (manifest.task && typeof manifest.task === 'object') {
-        const diskTs = Date.parse(manifest.task.updated_at) || 0;
-        const memTs = Date.parse(agent.task?.updated_at) || 0;
-        if (diskTs > memTs) {
-          agent.task = normalizeAgentTask(manifest.task, agent.name);
-          changed = true;
-        }
-      }
       if (manifest.runtimeProfile && !agent.runtimeProfile) {
         agent.runtimeProfile = normalizeRuntimeProfile(manifest.runtimeProfile);
         if (agent.runtimeProfile) changed = true;
@@ -1393,7 +1334,6 @@ for (const agent of Object.values(agents)) {
           agentId: manifest.id,
           online: false,
           offlineReason: 'orphan-discovered',
-          task: manifest.task,
           runtimeProfile: manifest.runtimeProfile,
           identity: manifest.identity || null,
           role: manifest.role || null,
@@ -1580,7 +1520,7 @@ function writeThruAgentHome(agentName) {
     let disk = {};
     try { disk = JSON.parse(readFileSync(agentJsonPath, 'utf-8')); } catch { /* new file */ }
     let changed = false;
-    for (const field of ['task', 'runtimeProfile', 'identity', 'role']) {
+    for (const field of ['runtimeProfile', 'identity', 'role']) {
       const next = agent[field] ?? null;
       const prev = disk[field] ?? null;
       if (JSON.stringify(next) !== JSON.stringify(prev)) {
@@ -1711,7 +1651,6 @@ function saveMessages() {
 function saveCursors() { return saveJson('cursors.json', cursors); }
 function saveServers() { saveJson('servers.json', servers); }
 function saveAgentRuntime(immediate = false) { return saveJson('agent_runtime.json', agentRuntime, { immediate }); }
-function saveTaskGraphs(next = taskGraphStore.dump()) { return saveJson('task_graphs.json', next); }
 function saveLocalActivitySweepState() { saveJson('local_activity_sweep.json', localActivitySweepState); }
 
 function ensureAgentRecord(name, defaults = {}) {
@@ -1752,7 +1691,6 @@ function ensureAgentRecord(name, defaults = {}) {
     stateDir: normalizeWorkspacePath(defaults.stateDir) || null,
     managedProjects: normalizeManagedProjects(defaults.managedProjects),
     human: normalizeHumanMeta(defaults.human, { preserveLegacy: true }),
-    task: normalizeAgentTask(defaults.task, agentName),
     runtimeProfile: normalizeRuntimeProfile(defaults.runtimeProfile),
     kind,
   };
@@ -2142,138 +2080,6 @@ const notificationRouter = new NotificationRouter({
     if (payload.sseEvent) broadcastSSE(payload.sseEvent, payload.sseData || payload);
   },
 });
-
-
-const taskGraphStore = createTaskGraphStore({
-  initialGraphs: taskGraphs,
-  save: (nextGraphs) => saveTaskGraphs(nextGraphs),
-  dispatchMessage: (payload) => dispatchTaskGraphMessage(payload),
-  emitEvent: (eventName, payload) => broadcastSSE(eventName, payload),
-});
-
-function buildTaskGraphDispatchKey(graphId, nodeId) {
-  const graphPart = normalizeOptionalText(graphId, 255);
-  const nodePart = normalizeOptionalText(nodeId, 255);
-  return graphPart && nodePart ? `task_graph_dispatch:${graphPart}:${nodePart}` : null;
-}
-
-function findTaskGraphDispatchMessage(graphId, nodeId, dispatchKey = null) {
-  const normalizedGraphId = normalizeOptionalText(graphId, 255);
-  const normalizedNodeId = normalizeOptionalText(nodeId, 255);
-  const normalizedDispatchKey = normalizeOptionalText(dispatchKey, 512)
-    || buildTaskGraphDispatchKey(normalizedGraphId, normalizedNodeId);
-  if (!normalizedGraphId || !normalizedNodeId) return null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    const schema = msg?.schema;
-    if (schema?.kind !== 'task_graph_dispatch') continue;
-    const payload = schema?.payload && typeof schema.payload === 'object' && !Array.isArray(schema.payload)
-      ? schema.payload
-      : {};
-    const payloadDispatchKey = normalizeOptionalText(payload.dispatchKey ?? payload.dispatch_key, 512);
-    const payloadGraphId = normalizeOptionalText(payload.graphId ?? payload.graph_id, 255);
-    const payloadNodeId = normalizeOptionalText(payload.nodeId ?? payload.node_id, 255);
-    if (normalizedDispatchKey && payloadDispatchKey === normalizedDispatchKey) return msg;
-    if (payloadGraphId === normalizedGraphId && payloadNodeId === normalizedNodeId) return msg;
-  }
-  return null;
-}
-
-function dispatchTaskGraphMessage(payload = {}) {
-  const schema = payload?.schema && typeof payload.schema === 'object' && !Array.isArray(payload.schema)
-    ? payload.schema
-    : {};
-  const schemaPayload = schema.payload && typeof schema.payload === 'object' && !Array.isArray(schema.payload)
-    ? schema.payload
-    : {};
-  const graphId = normalizeOptionalText(schemaPayload.graphId ?? schemaPayload.graph_id, 255);
-  const nodeId = normalizeOptionalText(schemaPayload.nodeId ?? schemaPayload.node_id, 255);
-  const dispatchKey = normalizeOptionalText(schemaPayload.dispatchKey ?? schemaPayload.dispatch_key, 512)
-    || buildTaskGraphDispatchKey(graphId, nodeId);
-  const existing = findTaskGraphDispatchMessage(graphId, nodeId, dispatchKey);
-  if (existing) return existing;
-  return dispatchInternalDirectMessage({
-    ...payload,
-    schema: {
-      ...schema,
-      kind: 'task_graph_dispatch',
-      version: Number(schema.version) || 1,
-      payload: {
-        ...schemaPayload,
-        dispatchKey,
-        graphId,
-        nodeId,
-      },
-    },
-  });
-}
-
-function taskGraphErrorStatus(error) {
-  switch (error?.code) {
-    case 'graph_not_found':
-    case 'node_not_found':
-      return 404;
-    case 'graph_exists':
-      return 409;
-    case 'graph_persistence_failed':
-    case 'graph_dispatch_failed':
-      return 503;
-    default:
-      return 400;
-  }
-}
-
-function respondTaskGraphError(res, error, fallback = 'task graph error') {
-  return res.status(taskGraphErrorStatus(error)).json({ error: error?.message || fallback });
-}
-
-function isTaskGraphDurabilityError(error) {
-  return error?.code === 'graph_persistence_failed' || error?.code === 'graph_dispatch_failed';
-}
-
-function handleTaskGraphMessageHook(msg) {
-  const kind = normalizeOptionalText(msg?.schema?.kind, 128);
-  if (kind !== 'task_graph_result' && kind !== 'task_graph_failed') return null;
-  const payload = (msg?.schema?.payload && typeof msg.schema.payload === 'object' && !Array.isArray(msg.schema.payload))
-    ? msg.schema.payload
-    : null;
-  if (!payload) return null;
-  const graphId = normalizeOptionalText(payload.graphId ?? payload.graph_id, 255);
-  const nodeId = normalizeOptionalText(payload.nodeId ?? payload.node_id, 255);
-  if (!graphId || !nodeId) return null;
-  const graph = taskGraphStore.getGraph(graphId);
-  const node = taskGraphStore.getNode(graphId, nodeId);
-  if (!graph || !node || graph.status !== 'active') return null;
-  if (!['pending', 'dispatched', 'active'].includes(node.status)) return null;
-  if (String(msg?.from || '').trim().toLowerCase() !== String(node.assignee || '').trim().toLowerCase()) return null;
-  if (node.message_id && normalizeOptionalText(msg?.reply_to, 255) !== node.message_id) return null;
-
-  const patch = kind === 'task_graph_result'
-    ? {
-      status: 'complete',
-      result: Object.prototype.hasOwnProperty.call(payload, 'result') ? payload.result : null,
-    }
-    : {
-      status: 'failed',
-      error: normalizeOptionalText(payload.error, 4000) || 'task graph node failed',
-    };
-
-  try {
-    taskGraphStore.updateNode(graphId, nodeId, patch);
-    const advanced = taskGraphStore.advanceGraph(graphId) || taskGraphStore.getGraph(graphId);
-    return {
-      handled: true,
-      graphId,
-      nodeId,
-      status: patch.status,
-      graphStatus: advanced?.status || graph.status,
-    };
-  } catch (error) {
-    if (isTaskGraphDurabilityError(error)) throw error;
-    console.warn(`task graph message hook ignored (${graphId}/${nodeId}): ${error?.message || error}`);
-    return null;
-  }
-}
 
 // ── Helpers ───────────────────────────────────────────────────────────
 function relativeTime(ts) {
@@ -2708,7 +2514,6 @@ function buildDuplicateMessageResponse(msg) {
     duplicate: true,
     warnings: [],
     delivery: { suppressed: msg.suppressedRecipients || [], targetKind: null },
-    taskGraph: null,
   };
 }
 
@@ -2811,50 +2616,6 @@ function dispatchStoredMessage(msg, options = {}) {
     }
   }
   return { ok: true, msg };
-}
-
-function dispatchInternalDirectMessage(payload = {}) {
-  const fromName = normalizeAgentName(payload.from) || (typeof payload.from === 'string' ? payload.from.trim() : '') || 'system';
-  const toName = normalizeAgentName(payload.to) || (typeof payload.to === 'string' ? payload.to.trim() : '');
-  if (!toName) throw new Error('to required');
-  const type = typeof payload.type === 'string' ? payload.type.trim().toLowerCase() : 'inform';
-  if (!['inform', 'request', 'reply'].includes(type)) {
-    throw new Error('invalid type');
-  }
-  const priority = normalizeMessagePriority(payload.priority);
-  if (!priority) throw new Error('invalid priority');
-  const normalizedSchema = normalizeMessageSchema(payload.schema);
-  if (normalizedSchema.error) throw new Error(normalizedSchema.error);
-  const summary = normalizeOptionalText(payload.summary, 4000);
-  const full = typeof payload.full === 'string' ? payload.full.trim() : '';
-  if (!summary) throw new Error('summary required');
-  const idReservation = reserveNextMsgId();
-  if (!idReservation.ok) {
-    throw new Error(idReservation.error || 'message id reservation failed');
-  }
-
-  const msg = {
-    id: idReservation.id,
-    ts: Date.now(),
-    from: fromName,
-    to: toName,
-    group: null,
-    type,
-    priority,
-    summary,
-    full,
-    mentions: [],
-    reply_to: null,
-    source: 'system',
-    sourceRoom: null,
-    viewToken: createMessageViewToken(),
-  };
-  if (normalizedSchema.value) msg.schema = normalizedSchema.value;
-  const senderIsAgent = fromName !== 'system' && isAgentRecord(agents[fromName]);
-  const directTargetKind = isAgentRecord(agents[toName]) ? 'agent' : 'human';
-  const result = dispatchStoredMessage(msg, { senderIsAgent, directTargetKind });
-  if (!result.ok) throw new Error(result.error || 'message persistence failed');
-  return result.msg;
 }
 
 function normalizeInboxGateReason(value) {
@@ -4762,7 +4523,6 @@ function serializeAgent(agent) {
     stateDir: normalizeWorkspacePath(agent.stateDir) || null,
     managedProjects: normalizeManagedProjects(agent.managedProjects),
     human: normalizeHumanMeta(agent.human),
-    task: normalizeAgentTask(agent.task, agent.name),
     runtimeProfile: redactRuntimeProfileSecrets(normalizeRuntimeProfile(agent.runtimeProfile)),
     environment: VALID_ENVIRONMENTS.has(agent.environment) ? agent.environment : classifyEnvironment(agent.name),
     activeNow: normalizeRuntimeActiveNow(runtime?.activeNow),
@@ -4998,7 +4758,6 @@ const catchupCursor = new Map();
 const catchupPushCursor = new Map();
 const pushNotifySkipLog = new Map();
 const SYSTEM_CATCHUP_SCHEMA_KIND = 'system_catchup';
-const SYSTEM_TASK_ASSIGNED_SCHEMA_KIND = 'system_task_assigned';
 
 function isSystemCatchupMessage(msg) {
   return normalizeOptionalText(msg?.schema?.kind, 128) === SYSTEM_CATCHUP_SCHEMA_KIND;
@@ -5634,7 +5393,6 @@ sseAdapter.installRoute(app, '/api/stream');
 const _tokenFromBody = r => r.body?.from || r.body?.name || '';
 const _tokenFromName = r => r.params?.name || '';
 const _tokenFromAgent = r => r.body?.agent || r.params?.agent || r.query?.agent || '';
-const _tokenFromNodeAssignee = r => { const g = taskGraphStore.getGraph(r.params?.id); return g?.nodes?.[r.params?.nodeId]?.assignee || ''; };
 app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) => {
   const {
     name,
@@ -5652,14 +5410,10 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
     presetId,
     managedProjects,
     human,
-    task,
     runtimeProfile,
     environment,
   } = req.body;
   if (!name) return res.status(400).json({ error: 'name required' });
-  if (task !== undefined && task !== null && !normalizeAgentTask(task, normalizeAgentName(name) || String(name || '').trim())) {
-    return res.status(400).json({ error: 'invalid task payload' });
-  }
   if (runtimeProfile !== undefined && runtimeProfile !== null && !normalizeRuntimeProfile(runtimeProfile)) {
     return res.status(400).json({ error: 'invalid runtimeProfile payload' });
   }
@@ -5721,9 +5475,6 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
       ? normalizeManagedProjects(managedProjects)
       : normalizeManagedProjects(existing.managedProjects),
     human: mergeHumanMeta(existing.human, human),
-    task: task !== undefined
-      ? normalizeAgentTask(task, agentName)
-      : normalizeAgentTask(existing.task, agentName),
     runtimeProfile: resolvedRuntimeProfile !== undefined
       ? mergeRuntimeProfileApiKeys(normalizeRuntimeProfile(resolvedRuntimeProfile), normalizeRuntimeProfile(existing.runtimeProfile))
       : normalizeRuntimeProfile(existing.runtimeProfile),
@@ -5775,13 +5526,9 @@ app.patch('/api/agents/:name', requireAgentToken(_tokenFromName), (req, res) => 
     stateDir,
     managedProjects,
     human,
-    task,
     runtimeProfile,
     environment,
   } = req.body;
-  if (task !== undefined && task !== null && !normalizeAgentTask(task, agentName)) {
-    return res.status(400).json({ error: 'invalid task payload' });
-  }
   if (runtimeProfile !== undefined && runtimeProfile !== null && !normalizeRuntimeProfile(runtimeProfile)) {
     return res.status(400).json({ error: 'invalid runtimeProfile payload' });
   }
@@ -5838,9 +5585,6 @@ app.patch('/api/agents/:name', requireAgentToken(_tokenFromName), (req, res) => 
   }
   if (human !== undefined) {
     agent.human = mergeHumanMeta(agent.human, human);
-  }
-  if (task !== undefined) {
-    agent.task = normalizeAgentTask(task, agentName);
   }
   if (runtimeProfile !== undefined) {
     agent.runtimeProfile = mergeRuntimeProfileApiKeys(normalizeRuntimeProfile(runtimeProfile), normalizeRuntimeProfile(agent.runtimeProfile));
@@ -6269,162 +6013,6 @@ app.post('/api/runtime/push-delivered', (req, res) => {
   res.json({ ok: true, agent: agentName });
 });
 
-// ── Tasks CRUD ───────────────────────────────────────────────────────
-const _tokenFromTaskAssignee = r => { const t = taskStore.getTask(r.params?.id); return t?.assignee || ''; };
-function parseTaskPageInt(value, fallback = 0) {
-  const n = Number.parseInt(value, 10);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
-}
-function parseTaskPageLimit(value) {
-  const n = Number.parseInt(value, 10);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return Math.min(n, 500);
-}
-
-function respondTaskStoreError(res, error, fallbackMessage) {
-  if (error.code === 'not_found') return res.status(404).json({ error: error.message });
-  if (error.code === 'persistence_failed') return res.status(503).json({ error: error.message });
-  if (error.code) return res.status(400).json({ error: error.message });
-  return res.status(500).json({ error: fallbackMessage });
-}
-
-function notifyTaskAssignee(task) {
-  if (!task || !task.assignee) return;
-  if (!isAgentRecord(agents[task.assignee])) return;
-  const title = (task.title || '').trim() || '(untitled)';
-  const desc = (task.description || '').trim();
-  const summary = `New task assigned: ${title} (${task.id}, ${task.priority})`;
-  const full = [
-    `You have been assigned a new task.`,
-    `id: ${task.id}`,
-    `title: ${title}`,
-    `priority: ${task.priority}`,
-    `status: ${task.status}`,
-    desc ? `description: ${desc}` : 'description: (none)',
-  ].join('\n');
-  try {
-    dispatchInternalDirectMessage({
-      from: 'system',
-      to: task.assignee,
-      type: 'inform',
-      priority: 'normal',
-      summary,
-      full,
-      schema: {
-        kind: SYSTEM_TASK_ASSIGNED_SCHEMA_KIND,
-        version: 1,
-        payload: { taskId: task.id, priority: task.priority, title },
-      },
-    });
-  } catch (e) {
-    // Best-effort notification: task creation is the primary contract and must
-    // succeed even if push-relay/queue isn't healthy. Surface for ops without
-    // failing the request.
-    console.warn(`[task] failed to notify assignee ${task.assignee} of ${task.id}: ${e.message}`);
-  }
-}
-
-app.post('/api/tasks', requireBearer, (req, res) => {
-  try {
-    const task = taskStore.createTask(req.body || {});
-    broadcastSSE('task_created', task);
-    notifyTaskAssignee(task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to create task');
-  }
-});
-
-app.get('/api/tasks', (req, res) => {
-  const filters = {};
-  if (req.query.assignee) filters.assignee = req.query.assignee;
-  if (req.query.status) filters.status = req.query.status;
-  if (req.query.priority) filters.priority = req.query.priority;
-  if (req.query.label) filters.label = req.query.label;
-  const offset = parseTaskPageInt(req.query.offset, 0);
-  const limit = parseTaskPageLimit(req.query.limit);
-  let taskRows = taskStore.listTasks(filters);
-  if (offset > 0 || limit !== null) {
-    taskRows = taskRows.slice(offset, limit === null ? undefined : offset + limit);
-  }
-  return res.json(taskRows);
-});
-
-app.get('/api/tasks/:id', (req, res) => {
-  const task = taskStore.getTask(req.params.id);
-  if (!task) return res.status(404).json({ error: 'task not found' });
-  return res.json(task);
-});
-
-app.patch('/api/tasks/:id', requireBearer, (req, res) => {
-  try {
-    const task = taskStore.updateTask(req.params.id, req.body || {});
-    broadcastSSE('task_updated', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to update task');
-  }
-});
-
-app.patch('/api/tasks/:id/execution', requireAgentToken(_tokenFromTaskAssignee), (req, res) => {
-  try {
-    const task = taskStore.updateTaskExecution(req.params.id, req.body || {});
-    broadcastSSE('task_updated', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to update task execution');
-  }
-});
-
-app.delete('/api/tasks/:id', requireBearer, (req, res) => {
-  try {
-    const task = taskStore.deleteTask(req.params.id);
-    if (!task) return res.status(404).json({ error: 'task not found' });
-    broadcastSSE('task_deleted', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to delete task');
-  }
-});
-
-app.post('/api/tasks/:id/accept', requireAgentToken(_tokenFromTaskAssignee), (req, res) => {
-  try {
-    const task = taskStore.transitionTask(req.params.id, 'accepted');
-    broadcastSSE('task_updated', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to accept task');
-  }
-});
-
-app.post('/api/tasks/:id/transition', requireAgentToken(_tokenFromTaskAssignee), (req, res) => {
-  try {
-    const status = (typeof req.body?.status === 'string') ? req.body.status.trim() : '';
-    if (!status) return res.status(400).json({ error: 'status is required' });
-    const task = taskStore.transitionTask(req.params.id, status, req.body);
-    broadcastSSE('task_updated', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to transition task');
-  }
-});
-
-app.post('/api/tasks/:id/comments', requireBearer, (req, res) => {
-  try {
-    const task = taskStore.addComment(req.params.id, req.body || {});
-    broadcastSSE('task_updated', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to add comment');
-  }
-});
-
-app.get('/api/agents/:name/tasks', (req, res) => {
-  const name = normalizeAgentName(req.params.name);
-  if (!name) return res.status(400).json({ error: 'invalid agent name' });
-  return res.json(taskStore.listTasks({ assignee: name }));
-});
-
 // ── Framework Presets CRUD ─────────────────────────────────────────────
 app.get('/api/framework-presets', requireBearer, (_req, res) => {
   return res.json(frameworkPresets.map(p => ({
@@ -6524,54 +6112,6 @@ app.delete('/api/framework-presets/:id', requireBearer, (req, res) => {
     return res.status(503).json({ error: 'framework preset persistence failed' });
   }
   return res.json({ ok: true, preset: { ...removed, apiKey: removed.apiKey ? true : null } });
-});
-
-app.post('/api/task-graphs', requireBearer, (req, res) => {
-  try {
-    const created = taskGraphStore.createGraph(req.body || {});
-    const graph = taskGraphStore.advanceGraph(created.id) || created;
-    return res.json({ ok: true, graph });
-  } catch (error) {
-    return respondTaskGraphError(res, error, 'failed to create task graph');
-  }
-});
-
-app.get('/api/task-graphs', (req, res) => {
-  try {
-    const status = normalizeOptionalText(req.query?.status, 32);
-    return res.json(taskGraphStore.listGraphs(status ? { status } : {}));
-  } catch (error) {
-    return respondTaskGraphError(res, error, 'failed to list task graphs');
-  }
-});
-
-app.get('/api/task-graphs/:id', (req, res) => {
-  const graph = taskGraphStore.getGraph(req.params.id);
-  if (!graph) return res.status(404).json({ error: 'task graph not found' });
-  return res.json(graph);
-});
-
-app.delete('/api/task-graphs/:id', requireBearer, (req, res) => {
-  try {
-    const graph = taskGraphStore.deleteGraph(req.params.id);
-    if (!graph) return res.status(404).json({ error: 'task graph not found' });
-    return res.json({ ok: true, graph });
-  } catch (error) {
-    return respondTaskGraphError(res, error, 'failed to delete task graph');
-  }
-});
-
-app.patch('/api/task-graphs/:id/nodes/:nodeId', requireAgentToken(_tokenFromNodeAssignee), (req, res) => {
-  try {
-    taskGraphStore.updateNode(req.params.id, req.params.nodeId, req.body || {});
-    const graph = taskGraphStore.advanceGraph(req.params.id) || taskGraphStore.getGraph(req.params.id);
-    if (!graph) return res.status(404).json({ error: 'task graph not found' });
-    const node = taskGraphStore.getNode(req.params.id, req.params.nodeId);
-    if (!node) return res.status(404).json({ error: 'task graph node not found' });
-    return res.json({ ok: true, graph, node });
-  } catch (error) {
-    return respondTaskGraphError(res, error, 'failed to update task graph node');
-  }
 });
 
 // ── Alerts CRUD ───────────────────────────────────────────────────────
@@ -7150,26 +6690,11 @@ app.post('/api/messages', requireAgentToken(_tokenFromBody), (req, res) => {
   if (!dispatchResult.ok) {
     return res.status(dispatchResult.status || 503).json({ error: dispatchResult.error || 'message persistence failed' });
   }
-  let taskGraph = null;
-  try {
-    taskGraph = handleTaskGraphMessageHook(msg);
-  } catch (error) {
-    return res.status(taskGraphErrorStatus(error)).json({
-      error: error?.message || 'task graph hook failed',
-      id: msg.id,
-      messageAccepted: true,
-      warnings,
-      delivery: { suppressed: msg.suppressedRecipients || [], targetKind: directTargetKind || null },
-      taskGraph: null,
-    });
-  }
-
   res.json({
     ok: true,
     id: msg.id,
     warnings,
     delivery: { suppressed: msg.suppressedRecipients || [], targetKind: directTargetKind || null },
-    taskGraph,
   });
 });
 
@@ -7760,7 +7285,6 @@ export {
   normalizeAgentName,
   normalizeHumanMeta,
   mergeHumanMeta,
-  normalizeAgentTask,
   serializeAgent,
   notificationRouter,
 };

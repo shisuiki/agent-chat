@@ -11,10 +11,7 @@ import { assertRuntimeDir, isLocalAgentServer as isLocalServerIdentity, resolveL
 import { enforceStartupConfig } from './lib/startup-config.js';
 import { createDashboardMutationBoundary } from './lib/dashboard/request-boundary.js';
 import { installDashboardPageRoutes } from './lib/dashboard/page-routes.js';
-import {
-  installAlertProxyRoutes,
-  installTaskProxyRoutes,
-} from './lib/dashboard/proxy-routes.js';
+import { installAlertProxyRoutes } from './lib/dashboard/proxy-routes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.dirname(__filename);
@@ -1267,7 +1264,6 @@ function syncLocalAgentMetaFromManifest(name, metaPath, localMeta, manifest, hum
     agentJsonPath: manifest?.agentJsonPath || (manifest?.homeDir ? path.join(manifest.homeDir, 'agent.json') : null),
     managedProjects: Array.isArray(manifest?.managedProjects) ? manifest.managedProjects : [],
     human: nextHuman,
-    task: normalizeTaskMeta(manifest?.task, name),
     runtimeProfile: normalizeRuntimeProfileMeta(manifest?.runtimeProfile),
   };
   mkdirSync(path.dirname(metaPath), { recursive: true });
@@ -1295,7 +1291,6 @@ function buildExpectedBackendAgentHomeState(name, manifest, human = null) {
     stateDir: manifest?.stateDir || null,
     managedProjects: Array.isArray(manifest?.managedProjects) ? sanitizeManagedProjects(manifest.managedProjects) : [],
     human: normalizeHumanSyncMeta(nextHuman),
-    task: normalizeTaskMeta(manifest?.task, name),
     runtimeProfile: normalizeRuntimeProfileMeta(manifest?.runtimeProfile),
   };
 }
@@ -1312,7 +1307,6 @@ function normalizeBackendAgentHomeState(agent, fallbackName = null) {
     stateDir: agent?.stateDir || null,
     managedProjects: Array.isArray(agent?.managedProjects) ? sanitizeManagedProjects(agent.managedProjects) : [],
     human: normalizeHumanSyncMeta(agent?.human),
-    task: normalizeTaskMeta(agent?.task, fallbackName),
     runtimeProfile: normalizeRuntimeProfileMeta(agent?.runtimeProfile),
   };
 }
@@ -1327,7 +1321,6 @@ function summarizeBackendStateMismatches(expected, actual) {
     'stateDir',
     'managedProjects',
     'human',
-    'task',
     'runtimeProfile',
   ];
   const mismatches = [];
@@ -1576,48 +1569,6 @@ function normalizeMetaText(value, maxLen = 4000) {
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
 }
 
-function normalizeMetaIsoTimestamp(value) {
-  const raw = normalizeMetaText(value, 128);
-  if (!raw) return null;
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) return null;
-  return new Date(ms).toISOString();
-}
-
-function normalizeTaskStatus(value) {
-  const raw = normalizeMetaText(value, 32);
-  if (!raw) return null;
-  const lower = raw.toLowerCase();
-  if (['active', 'waiting', 'blocked', 'done'].includes(lower)) return lower;
-  return null;
-}
-
-function normalizeTaskMeta(value, fallbackOwner = null) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const status = normalizeTaskStatus(value.status);
-  if (!status) return null;
-  const owner = normalizeMetaText(value.owner, 128) || normalizeMetaText(fallbackOwner, 128);
-  const updatedAt = normalizeMetaIsoTimestamp(value.updated_at);
-  const heartbeatAt = normalizeMetaIsoTimestamp(value.heartbeat_at);
-  const waitingReason = normalizeMetaText(value.waiting_reason, 2000);
-  const waitingUntil = normalizeMetaIsoTimestamp(value.waiting_until);
-  const id = normalizeMetaText(value.id, 256);
-  if (!id || !owner || !updatedAt || !heartbeatAt) return null;
-  if (status === 'waiting') {
-    if (!waitingReason || !waitingUntil) return null;
-  }
-  return {
-    id,
-    owner,
-    status,
-    updated_at: updatedAt,
-    heartbeat_at: heartbeatAt,
-    waiting_reason: status === 'waiting' ? waitingReason : null,
-    waiting_until: status === 'waiting' ? waitingUntil : null,
-  };
-}
-
 function normalizeRuntimeProfileRole(value) {
   if (value === null) return null;
   if (!value || typeof value !== 'object') return null;
@@ -1669,7 +1620,6 @@ app.get('/api/agents/detail/:name', async (req, res) => {
       detail.stateDir = agent.stateDir || null;
       detail.managedProjects = Array.isArray(agent.managedProjects) ? agent.managedProjects : [];
       detail.human = (agent.human && typeof agent.human === 'object') ? agent.human : {};
-      detail.task = normalizeTaskMeta(agent.task, name);
       detail.runtimeProfile = normalizeRuntimeProfileMeta(agent.runtimeProfile);
       detail.role = agent.role || null;
     }
@@ -1692,7 +1642,6 @@ app.get('/api/agents/detail/:name', async (req, res) => {
     detail.homeDir = detail.homeDir || localMeta.homeDir || null;
     detail.workdir = detail.workdir || localMeta.workdir || null;
     detail.stateDir = detail.stateDir || localMeta.stateDir || null;
-    detail.task = detail.task || normalizeTaskMeta(localMeta.task, name);
     detail.runtimeProfile = detail.runtimeProfile || normalizeRuntimeProfileMeta(localMeta.runtimeProfile);
   }
 
@@ -1711,7 +1660,6 @@ app.get('/api/agents/detail/:name', async (req, res) => {
     detail.human = (v1Manifest.human && typeof v1Manifest.human === 'object')
       ? v1Manifest.human
       : (detail.human || {});
-    detail.task = normalizeTaskMeta(v1Manifest.task, name);
     detail.runtimeProfile = normalizeRuntimeProfileMeta(v1Manifest.runtimeProfile);
   } else {
     detail.v1 = false;
@@ -1947,13 +1895,6 @@ app.patch('/api/agents/:name/home-metadata', async (req, res) => {
   } else if (!Array.isArray(next.managedProjects)) {
     next.managedProjects = [];
   }
-  if (Object.prototype.hasOwnProperty.call(body, 'task')) {
-    const nextTask = normalizeTaskMeta(body.task, name);
-    if (body.task !== null && !nextTask) {
-      return res.status(400).json({ error: 'invalid task payload' });
-    }
-    next.task = nextTask;
-  }
   if (Object.prototype.hasOwnProperty.call(body, 'runtimeProfile')) {
     const nextRuntimeProfile = normalizeRuntimeProfileMeta(body.runtimeProfile);
     if (body.runtimeProfile !== null && !nextRuntimeProfile) {
@@ -1984,7 +1925,6 @@ app.patch('/api/agents/:name/home-metadata', async (req, res) => {
       workdir: next.workdir || null,
       stateDir: next.stateDir || null,
       manifestPath: next.agentJsonPath || path.join(next.homeDir, 'agent.json'),
-      task: normalizeTaskMeta(next.task, name),
       runtimeProfile: normalizeRuntimeProfileMeta(next.runtimeProfile),
     },
   });
@@ -2304,8 +2244,6 @@ app.delete('/api/framework-presets/:id', async (req, res) => {
     res.status(r.status).json(data);
   } catch (e) { res.status(502).json({ error: 'backend unreachable', detail: e.message }); }
 });
-
-installTaskProxyRoutes(app, { backendBaseUrl: BACKEND_V2_URL, backendFetch });
 
 // SSE for queue updates (reuse existing SSE clients, send typed events)
 function queueSnapshot() {
@@ -2647,7 +2585,7 @@ async function sweepPaneSnapshots() {
 installAlertProxyRoutes(app, { backendBaseUrl: BACKEND_V2_URL, backendFetch });
 
 // Backend SSE consumer — forward alert events to dashboard clients
-const ALERT_SSE_EVENTS = new Set(['alert_created', 'alert_updated', 'alert_resolved', 'alert_deleted', 'message', 'task_created', 'task_updated', 'task_deleted']);
+const ALERT_SSE_EVENTS = new Set(['alert_created', 'alert_updated', 'alert_resolved', 'alert_deleted', 'message']);
 let backendSSEAbort = null;
 async function connectBackendSSE() {
   if (!runtimeLoopsStarted) return;

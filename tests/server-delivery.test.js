@@ -1186,49 +1186,6 @@ describe('server delivery path', () => {
     expect(serverModule.getPaneIdleMs('alpha:0.0')).toBeGreaterThanOrEqual(20_000);
   });
 
-  test('task graph proxy routes forward to the backend correctly', async () => {
-    runtimeDir = mkdtempSync(path.join(os.tmpdir(), 'agent-chat-server-delivery-test-'));
-    mkdirSync(path.join(runtimeDir, 'logs'), { recursive: true });
-    mkdirSync(path.join(runtimeDir, 'data', 'agents'), { recursive: true });
-    serverModule = await importServer(runtimeDir);
-
-    const seen = [];
-    serverModule.setServerTestHooks({
-      backendFetch: async (url, init = {}) => {
-        seen.push({ url: String(url), method: init.method || 'GET', body: init.body || null });
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ ok: true, graph: { id: 'graph_1' }, node: { id: 'a' } }),
-          text: async () => '',
-        };
-      },
-    });
-
-    const create = await request(serverModule.app).post('/api/task-graphs').send({ owner: 'orchestrator' });
-    const list = await request(serverModule.app).get('/api/task-graphs?status=active');
-    const show = await request(serverModule.app).get('/api/task-graphs/graph_1');
-    const patch = await request(serverModule.app).patch('/api/task-graphs/graph_1/nodes/a').send({ status: 'complete' });
-    const remove = await request(serverModule.app).delete('/api/task-graphs/graph_1');
-
-    expect(create.status).toBe(200);
-    expect(list.status).toBe(200);
-    expect(show.status).toBe(200);
-    expect(patch.status).toBe(200);
-    expect(remove.status).toBe(200);
-
-    const taskGraphRequests = seen
-      .map((row) => ({ url: row.url.replace(/^https?:\/\/[^/]+/, ''), method: row.method }))
-      .filter((row) => row.url.startsWith('/api/task-graph'));
-    expect(taskGraphRequests).toEqual([
-      { url: '/api/task-graphs', method: 'POST' },
-      { url: '/api/task-graphs?status=active', method: 'GET' },
-      { url: '/api/task-graphs/graph_1', method: 'GET' },
-      { url: '/api/task-graphs/graph_1/nodes/a', method: 'PATCH' },
-      { url: '/api/task-graphs/graph_1', method: 'DELETE' },
-    ]);
-  });
-
   test('dashboard backend proxy route clusters forward to the backend correctly', async () => {
     runtimeDir = mkdtempSync(path.join(os.tmpdir(), 'agent-chat-server-delivery-test-'));
     mkdirSync(path.join(runtimeDir, 'logs'), { recursive: true });
@@ -1248,25 +1205,16 @@ describe('server delivery path', () => {
       },
     });
 
-    const taskCreate = await request(serverModule.app).post('/api/tasks').send({ title: 'ship it' });
-    const taskList = await request(serverModule.app).get('/api/tasks?assignee=alpha&status=open&limit=25&offset=5');
     const alertTransition = await request(serverModule.app)
       .post('/api/alerts/alert_1/transition')
       .send({ status: 'resolved' });
 
-    expect(taskCreate.status).toBe(200);
-    expect(taskList.status).toBe(200);
     expect(alertTransition.status).toBe(200);
 
     const proxyRequests = seen
       .map((row) => ({ url: row.url.replace(/^https?:\/\/[^/]+/, ''), method: row.method }))
-      .filter((row) => (
-        row.url.startsWith('/api/tasks')
-        || row.url.startsWith('/api/alerts')
-      ));
+      .filter((row) => row.url.startsWith('/api/alerts'));
     expect(proxyRequests).toEqual([
-      { url: '/api/tasks', method: 'POST' },
-      { url: '/api/tasks?assignee=alpha&status=open&limit=25&offset=5', method: 'GET' },
       { url: '/api/alerts/alert_1/transition', method: 'POST' },
     ]);
   });

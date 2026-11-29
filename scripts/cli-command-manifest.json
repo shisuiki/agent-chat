@@ -7,7 +7,6 @@
         { "command": "register-tmux", "target": "agent-register-tmux" },
         { "command": "up-v1", "target": "agent-up-v1", "aliases": ["v1-up"] },
         { "command": "project", "target": "agent-project" },
-        { "command": "graph", "target": "agent-graph" },
         { "command": "down", "target": "agent-down" },
         { "command": "ls", "target": "agent-ls", "aliases": ["list"] },
         { "command": "resume-id", "target": "agent-resume-id" },
@@ -16,7 +15,6 @@
         { "command": "service", "target": "agent-service" },
         { "command": "verify-remote", "target": "verify-remote", "aliases": ["verify"] },
         { "command": "audit", "target": "agent-audit" },
-        { "command": "benchmark", "target": "agent-benchmark" },
         { "command": "maintain", "target": "agent-maintain" },
         { "command": "prune-agents", "target": "agentchat-prune-agents" },
         { "command": "sync-skills", "target": "agentchat-sync-skills" },
@@ -75,9 +73,7 @@
       "unsupportedSmoke": [
         "up-v1",
         "project",
-        "graph",
         "resume-id",
-        "benchmark",
         "audit",
         "sync-skills",
         "check-mcp"

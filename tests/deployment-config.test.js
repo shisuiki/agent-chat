@@ -1,10 +1,8 @@
 import { describe, expect, test } from 'vitest';
 import { spawnSync } from 'child_process';
 import { readFileSync } from 'fs';
-import os from 'os';
 import path from 'path';
 
-import { defaultBenchmarkRuntimeRoot } from '../lib/benchmark-workflow.js';
 import { collectMissingRequiredEnv, enforceStartupConfig } from '../lib/startup-config.js';
 
 describe('deployment configuration', () => {
@@ -12,11 +10,6 @@ describe('deployment configuration', () => {
     const pkg = JSON.parse(readFileSync('package.json', 'utf-8'));
     expect(pkg.engines).toEqual({ node: '>=22.0.0' });
     expect(readFileSync('.nvmrc', 'utf-8').trim()).toBe('22');
-  });
-
-  test('benchmark runtime defaults under ~/.agentchat', () => {
-    expect(defaultBenchmarkRuntimeRoot({})).toBe(path.resolve(os.homedir(), '.agentchat', 'bench-runtime'));
-    expect(defaultBenchmarkRuntimeRoot({ AGENT_CHAT_BENCH_RUNTIME_DIR: '/tmp/custom-bench' })).toBe('/tmp/custom-bench');
   });
 
   test('startup config treats API_TOKEN as required', () => {

@@ -188,7 +188,6 @@ describe('backend message API', () => {
         duplicate: true,
         warnings: [],
         delivery: { suppressed: [], targetKind: null },
-        taskGraph: null,
       });
 
       const persisted = readPersistedMessages(context.runtimeDir)

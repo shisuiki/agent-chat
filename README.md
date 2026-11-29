@@ -8,7 +8,7 @@ Agent Chat is a local-first coordination system for Claude Code, Codex, and othe
 
 | Component | Role |
 | --- | --- |
-| `backend-v2.js` | Central API, durable JSON stores, agent registry, task graphs, alerts, SSE stream, auth boundary |
+| `backend-v2.js` | Central API, durable JSON stores, agent registry, alerts, SSE stream, auth boundary |
 | `server.js` | Local dashboard and queue/reminder delivery surface |
 | `push-relay.js` | Local SSE consumer that injects notifications into local tmux panes |
 | `mcp-server.js` | Per-agent MCP server exposing messaging tools to Claude/Codex |
@@ -126,10 +126,10 @@ Agent Chat has two installation profiles:
 
 | Profile | Install from | Installs | CLI scope | Use when |
 | --- | --- | --- | --- | --- |
-| Full local stack | repository root, `./install-full.sh` | Backend, dashboard, local push relay, optional Matrix bridge, full CLI links, local skills, MCP config | Full `bin/agentchat`, including `up-v1`, `project`, `graph`, `audit`, `benchmark`, `sync-skills`, and local service commands | This machine owns the backend, dashboard, local agents, or Matrix bridge |
+| Full local stack | repository root, `./install-full.sh` | Backend, dashboard, local push relay, optional Matrix bridge, full CLI links, local skills, MCP config | Full `bin/agentchat`, including `up-v1`, `project`, `audit`, `sync-skills`, and local service commands | This machine owns the backend, dashboard, local agents, or Matrix bridge |
 | Remote relay | `remote/install-remote.sh` or generated `remote-dist` | Remote push relay, remote helper CLI, MCP config, optional git-checkout autodeploy | Minimal remote commands for relay operation, remote agent launch, status, send, update, service, verify, and maintenance | This machine only runs agents that connect back to an existing backend |
 
-The full installer links every executable helper from `bin/` into the configured `--bin-dir` path. The remote relay installer links the remote helper set only. Remote relay installs are intentionally smaller than full installs, so commands such as `up-v1`, `project`, `graph`, and `audit` are available from the full local stack, not from standalone remote relay packages.
+The full installer links every executable helper from `bin/` into the configured `--bin-dir` path. The remote relay installer links the remote helper set only. Remote relay installs are intentionally smaller than full installs, so commands such as `up-v1`, `project`, and `audit` are available from the full local stack, not from standalone remote relay packages.
 
 ## Uninstallation
 
@@ -315,8 +315,7 @@ Dashboard pages:
 | Path | Purpose |
 | --- | --- |
 | `/` | Fleet monitor |
-| `/agents/<name>` | Agent detail, terminal capture, tasks, audit |
-| `/tasks` | Task list and task actions |
+| `/agents/<name>` | Agent detail, terminal capture |
 | `/alerts` | Alert dashboard |
 | `/config` | Agent and preset configuration |
 

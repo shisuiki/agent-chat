@@ -126,10 +126,10 @@ Agent Chat 有两种安装 profile：
 
 | Profile | 从哪里安装 | 安装内容 | CLI 范围 | 适用场景 |
 | --- | --- | --- | --- | --- |
-| Full local stack | 仓库根目录，`./install-full.sh` | 后端、控制台、本地 push relay、可选 Matrix bridge、完整 CLI 链接、本地 skills、MCP 配置 | 完整 `bin/agentchat`，包含 `up-v1`、`project`、`graph`、`audit`、`benchmark`、`sync-skills` 和本地 service 命令 | 这台机器负责后端、控制台、本地 Agent 或 Matrix bridge |
+| Full local stack | 仓库根目录，`./install-full.sh` | 后端、控制台、本地 push relay、可选 Matrix bridge、完整 CLI 链接、本地 skills、MCP 配置 | 完整 `bin/agentchat`，包含 `up-v1`、`project`、`audit`、`sync-skills` 和本地 service 命令 | 这台机器负责后端、控制台、本地 Agent 或 Matrix bridge |
 | Remote relay | `remote/install-remote.sh` 或生成的 `remote-dist` | 远程 push relay、远程辅助 CLI、MCP 配置、可选 git checkout 自动部署 | 面向 relay 运维、远程 Agent 启动、状态、发送、更新、service、verify 和维护的最小命令集 | 这台机器只运行连接回已有后端的 Agent |
 
-Full installer 会把 `bin/` 下的可执行辅助命令链接到配置的 `--bin-dir` 路径。Remote relay installer 只链接远程辅助命令集。Remote relay 安装有意比 full install 更小，因此 `up-v1`、`project`、`graph`、`audit` 等命令属于 full local stack，不属于 standalone remote relay 包。
+Full installer 会把 `bin/` 下的可执行辅助命令链接到配置的 `--bin-dir` 路径。Remote relay installer 只链接远程辅助命令集。Remote relay 安装有意比 full install 更小，因此 `up-v1`、`project`、`audit` 等命令属于 full local stack，不属于 standalone remote relay 包。
 
 ## 卸载
 
@@ -315,8 +315,7 @@ agentchat maintain --dry-run
 | 路径 | 用途 |
 | --- | --- |
 | `/` | Agent 总览 |
-| `/agents/<name>` | Agent 详情、终端捕获、任务和审计 |
-| `/tasks` | 任务列表和任务操作 |
+| `/agents/<name>` | Agent 详情、终端捕获 |
 | `/alerts` | 告警面板 |
 | `/config` | Agent 和预设配置 |
 

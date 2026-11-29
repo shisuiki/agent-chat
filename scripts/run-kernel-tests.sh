@@ -109,13 +109,11 @@ start_shard "api messaging" \
 start_shard "api runtime" \
   tests/agent-state.test.js \
   tests/agent-state-integration.test.js \
-  tests/api-task-graphs.test.js \
   tests/api-server-heartbeat.test.js \
   tests/api-runtime.test.js
 
 start_shard "backend api" \
   tests/api-framework-presets.test.js \
-  tests/api-tasks.test.js \
   tests/alert-store.test.js \
   tests/api-agents.test.js \
   tests/api-audit.test.js \
@@ -139,9 +137,7 @@ start_shard "contracts and cli" \
   tests/architecture-boundaries-check.test.js \
   tests/ci-workflow.test.js \
   tests/bot-command-acl.test.js \
-  tests/source-of-truth.test.js \
   tests/cli-agent-project.test.js \
-  tests/cli-agent-graph.test.js \
   tests/cli-agent-ls.test.js \
   tests/cli-register-tmux.test.js \
   tests/cli-agent-up-resume-id.test.js \

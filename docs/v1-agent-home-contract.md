@@ -29,7 +29,6 @@ Scope: development implementation only (`no migration`, `no live runtime cutover
   workdir/
     CLAUDE.md
     AGENTS.md
-    task-writer
     docs/
       AGENTS.md -> ../AGENTS.md
       CLAUDE.md -> ../CLAUDE.md
@@ -48,7 +47,6 @@ Ownership model:
 - `workdir/`: agent-writable workspace.
 - `workdir/CLAUDE.md`: maintained Claude workspace instructions generated from the repo template source-of-truth.
 - `workdir/AGENTS.md`: maintained agent role/boundary/bootstrap instructions generated from the repo template source-of-truth.
-- `workdir/task-writer`: maintained wrapper for canonical task-state writes through the home control-plane.
 - `workdir/docs/AGENTS.md`: compatibility link/mirror back to `../AGENTS.md`.
 - `workdir/docs/CLAUDE.md`: compatibility link/mirror back to `../CLAUDE.md`.
 
@@ -77,15 +75,6 @@ Ownership model:
     "notes": "<string>",
     "projectScope": "<string>"
   },
-  "task": {
-    "id": "<string>",
-    "owner": "<string>",
-    "status": "active|waiting|blocked|done",
-    "updated_at": "<ISO8601>",
-    "heartbeat_at": "<ISO8601>",
-    "waiting_reason": "<nullable string>",
-    "waiting_until": "<nullable ISO8601>"
-  },
   "runtimeProfile": {
     "primary": {
       "framework": "<nullable string>",
@@ -109,7 +98,6 @@ Ownership model:
 3. No implicit migration of existing legacy metadata.
 4. Workspace instructions are generated from `docs/workspace-claude-md-template.md` (`Template-Version: v1`), not inline hardcoded text.
 5. Provisioning writes concrete root `workdir/CLAUDE.md` and `workdir/AGENTS.md`, then maintains `workdir/docs/CLAUDE.md` and `workdir/docs/AGENTS.md` as compatibility links/mirrors.
-6. Provisioning writes a concrete `workdir/task-writer` wrapper that updates canonical task state through the existing v1 home control-plane route.
 
 ## Docs Resolution Rules
 

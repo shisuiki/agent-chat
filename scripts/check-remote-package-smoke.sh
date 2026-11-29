@@ -148,20 +148,20 @@ echo "[OK] Generated remote autodeploy service contract is stable"
 
 help_output="$("$PKG_DIR/bin/agentchat" --help)"
 printf '%s' "$help_output" | grep -q 'Usage: agentchat <command> \[args\]' || fail "generated agentchat help missing usage"
-for unsupported in up-v1 project graph resume-id benchmark audit sync-skills check-mcp; do
+for unsupported in up-v1 project resume-id audit sync-skills check-mcp; do
   if printf '%s\n' "$help_output" | grep -Eq "^[[:space:]]*$unsupported([[:space:]]|$)"; then
     fail "generated remote help advertises unsupported command: $unsupported"
   fi
 done
 echo "[OK] Generated remote help is profile-scoped"
 
-GRAPH_OUT="$TMP_DIR/agentchat-remote-graph.out"
-GRAPH_ERR="$TMP_DIR/agentchat-remote-graph.err"
-if "$PKG_DIR/bin/agentchat" graph >"$GRAPH_OUT" 2>"$GRAPH_ERR"; then
-  fail "generated remote agentchat graph unexpectedly succeeded"
+PROJECT_OUT="$TMP_DIR/agentchat-remote-project.out"
+PROJECT_ERR="$TMP_DIR/agentchat-remote-project.err"
+if "$PKG_DIR/bin/agentchat" project >"$PROJECT_OUT" 2>"$PROJECT_ERR"; then
+  fail "generated remote agentchat project unexpectedly succeeded"
 fi
-if ! grep -qi 'unknown or unsupported remote command' "$GRAPH_ERR"; then
-  cat "$GRAPH_ERR" >&2
+if ! grep -qi 'unknown or unsupported remote command' "$PROJECT_ERR"; then
+  cat "$PROJECT_ERR" >&2
   fail "generated remote unsupported command did not fail clearly"
 fi
 echo "[OK] Generated remote unsupported command fails clearly"

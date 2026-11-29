@@ -68,7 +68,6 @@ function syncLegacyMeta(homeRoot, manifest) {
     v1HomeManaged: true,
     managedProjects: Array.isArray(manifest?.managedProjects) ? manifest.managedProjects : [],
     human: (manifest?.human && typeof manifest.human === 'object') ? manifest.human : {},
-    task: manifest?.task || null,
     runtimeProfile: manifest?.runtimeProfile || null,
   };
   ensureDir(path.dirname(metaPath));

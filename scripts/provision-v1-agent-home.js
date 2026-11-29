@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'fs';
 import { randomBytes } from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -14,10 +14,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const WORKSPACE_CLAUDE_TEMPLATE_PATH = path.join(__dirname, '..', 'docs', 'workspace-claude-md-template.md');
 const WORKSPACE_AGENTS_TEMPLATE_PATH = path.join(__dirname, '..', 'docs', 'workspace-agents-md-template.md');
-const TASK_WRITER_SCRIPT_PATH = path.join(__dirname, 'write-v1-agent-task.js');
 const WORKSPACE_CLAUDE_TEMPLATE_VERSION = 'v1';
 const WORKSPACE_AGENTS_TEMPLATE_VERSION = 'v1';
-const TASK_WRITER_WRAPPER_VERSION = 'v1';
 
 function parseArgs(argv) {
   const args = {
@@ -131,14 +129,6 @@ function isManagedWorkspaceAgentsContent(content) {
   return String(content || '').includes(workspaceAgentsTemplateMarker());
 }
 
-function taskWriterWrapperMarker(version = TASK_WRITER_WRAPPER_VERSION) {
-  return `agentchat-task-writer-wrapper: ${version}`;
-}
-
-function isManagedTaskWriterWrapper(content) {
-  return String(content || '').includes(taskWriterWrapperMarker());
-}
-
 function isLegacyWorkspaceClaudeStub(content) {
   const text = String(content || '');
   return text.includes('This is a v1 agent home workdir.')
@@ -210,32 +200,6 @@ function writeManagedWorkspaceAgents(filePath, content) {
     if (current === content) return 'unchanged';
   }
   writeFileSync(filePath, content, 'utf-8');
-  return 'written';
-}
-
-function renderTaskWriterWrapper(repoRoot) {
-  const writerScript = path.join(repoRoot, 'scripts', 'write-v1-agent-task.js');
-  return `#!/usr/bin/env bash
-# ${taskWriterWrapperMarker()}
-set -euo pipefail
-WORKDIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
-exec node "${writerScript}" --workdir "$WORKDIR" "$@"
-`;
-}
-
-function writeManagedTaskWriterWrapper(filePath, content) {
-  if (existsSync(filePath)) {
-    const current = readFileSync(filePath, 'utf-8');
-    if (!isManagedTaskWriterWrapper(current)) {
-      return 'preserved-manual';
-    }
-    if (current === content) {
-      chmodSync(filePath, 0o755);
-      return 'unchanged';
-    }
-  }
-  writeFileSync(filePath, content, 'utf-8');
-  chmodSync(filePath, 0o755);
   return 'written';
 }
 
@@ -347,14 +311,12 @@ Track agent-owned project material under \`../projects/\`.
   const agentsRootStatus = writeManagedWorkspaceAgents(path.join(paths.workdir, 'AGENTS.md'), renderedAgents);
   const docsClaudeStatus = ensureDocsClaudeCompatibilityLink(paths);
   const docsAgentsStatus = ensureDocsAgentsCompatibilityLink(paths);
-  const taskWriterStatus = writeManagedTaskWriterWrapper(paths.taskWriterPath, renderTaskWriterWrapper(path.join(__dirname, '..')));
   return {
     agentKnowledgeStatus: existsSync(path.join(paths.docsDir, 'agent-knowledge.md')) ? 'present' : 'missing',
     claudeRootStatus,
     agentsRootStatus,
     docsClaudeStatus,
     docsAgentsStatus,
-    taskWriterStatus,
   };
 }
 
@@ -392,7 +354,6 @@ function syncLegacyMeta(homeRoot, manifest) {
     v1HomeManaged: true,
     managedProjects: Array.isArray(manifest?.managedProjects) ? manifest.managedProjects : [],
     human: (manifest?.human && typeof manifest.human === 'object') ? manifest.human : {},
-    task: manifest?.task || null,
     runtimeProfile: manifest?.runtimeProfile || null,
   };
   ensureDir(path.dirname(metaPath));
@@ -480,7 +441,6 @@ function main() {
     workdir: paths.workdir,
     stateDir: paths.stateDir,
     managedProjects,
-    task: existing?.task || null,
     runtimeProfile: existing?.runtimeProfile || null,
     human: {
       ...((existing?.human && typeof existing.human === 'object') ? existing.human : {}),

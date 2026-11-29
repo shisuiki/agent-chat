@@ -13,7 +13,6 @@ Generated-For: v1 agent home workspace
 - Read `docs/agent-knowledge.md`.
 - Then read `docs/plan.md`, then tail `docs/progress.md`.
 - Check `docs/projects.md` to know which project you own and where its code lives.
-- Use `./task-writer` to write canonical task state for this workspace; do not treat docs text as the task truth source.
 
 ## Where to work
 
@@ -26,13 +25,6 @@ Your CWD is `workdir/`. This is your coordination root, not a codebase.
 If the operator asks you to edit the source repo directly (outside your home), do so — but never confuse your `projects/` copy with the source. Run `readlink projects/<name>` or check `docs/projects.md` to know which model applies.
 
 **Do not** create long-lived code, scripts, or project files in the workspace root or `docs/`. Those are coordination surfaces, not code trees.
-
-Task state lives in the shared control-plane object, not in `docs/plan.md` alone. Use the provisioned `./task-writer` wrapper when you need to:
-- start a new batch: `./task-writer start --id <task-id>`
-- heartbeat a live batch: `./task-writer heartbeat`
-- declare safe waiting: `./task-writer wait --reason "<reason>" --until <ISO-8601>`
-- resume active work on the same task: `./task-writer resume`
-- mark the current batch done: `./task-writer done`
 
 ## Directory contract
 

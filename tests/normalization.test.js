@@ -126,6 +126,7 @@ describe('normalization helpers', () => {
       manualDown: false,
       human: { owner: ' Alice ', notes: 'legacy' },
       managedProjects: [{ name: 'proj', path: '/tmp/proj', source: 'cli' }],
+      runtimeProfile: { primary: { framework: 'claude', apiKey: 'secret' } },
     });
 
     expect(serialized.online).toBe(false);
@@ -133,7 +134,8 @@ describe('normalization helpers', () => {
     expect(serialized.blocked).toBe(true);
     expect(serialized.blockedTier).toBe(1);
     expect(serialized.human).toEqual({ owner: 'Alice' });
-    expect(serialized.managedProjects).toEqual([{ name: 'proj', path: '/tmp/proj', source: 'cli', originPath: null }]);
+    expect(serialized).not.toHaveProperty('managedProjects');
+    expect(serialized).not.toHaveProperty('runtimeProfile');
     expect(serialized.workspacePath).toBe('/tmp/work');
     expect(serialized.mcpPresent).toBe(false);
   });

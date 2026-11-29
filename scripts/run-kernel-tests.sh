@@ -131,13 +131,12 @@ start_shard "delivery and dashboard" \
 start_shard "contracts and cli" \
   tests/runtime-parity.test.js \
   tests/runtime-dir-guard.test.js \
-  tests/agent-home-v1.test.js \
+  tests/agent-state-dir.test.js \
   tests/mcp-media-cache.test.js \
   tests/mcp-heartbeat.test.js \
   tests/architecture-boundaries-check.test.js \
   tests/ci-workflow.test.js \
   tests/bot-command-acl.test.js \
-  tests/cli-agent-project.test.js \
   tests/cli-agent-ls.test.js \
   tests/cli-register-tmux.test.js \
   tests/cli-agent-up-resume-id.test.js \

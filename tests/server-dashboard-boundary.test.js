@@ -547,7 +547,6 @@ describe('server dashboard mutation boundary', () => {
     expect(alerts.status).toBe(200);
     expect(detail.status).toBe(200);
     expect(monitor.text).toContain("payload.filter(function(item) { return item && typeof item === 'object'; })");
-    expect(monitor.text).toContain('function normalizeNewAgentPresetPayload(payload)');
     expect(alerts.text).toContain('function normalizeAlertsPayload(payload)');
     expect(detail.text).toContain('function normalizeObjectArray(payload)');
     expect(detail.text).toContain('function normalizeDmMessagesPayload(payload)');

@@ -80,7 +80,7 @@ http://127.0.0.1:8084
 Start an agent:
 
 ```bash
-agentchat up-v1 alice codex --project "$HOME/projects/example" --project-mode symlink --fresh
+agentchat up alice "$HOME/projects/example" codex --fresh
 ```
 
 Send a message:
@@ -126,10 +126,10 @@ Agent Chat has two installation profiles:
 
 | Profile | Install from | Installs | CLI scope | Use when |
 | --- | --- | --- | --- | --- |
-| Full local stack | repository root, `./install-full.sh` | Backend, dashboard, local push relay, optional Matrix bridge, full CLI links, local skills, MCP config | Full `bin/agentchat`, including `up-v1`, `project`, `audit`, `sync-skills`, and local service commands | This machine owns the backend, dashboard, local agents, or Matrix bridge |
+| Full local stack | repository root, `./install-full.sh` | Backend, dashboard, local push relay, optional Matrix bridge, full CLI links, local skills, MCP config | Full `bin/agentchat`, including `resume-id`, `audit`, `sync-skills`, and local service commands | This machine owns the backend, dashboard, local agents, or Matrix bridge |
 | Remote relay | `remote/install-remote.sh` or generated `remote-dist` | Remote push relay, remote helper CLI, MCP config, optional git-checkout autodeploy | Minimal remote commands for relay operation, remote agent launch, status, send, update, service, verify, and maintenance | This machine only runs agents that connect back to an existing backend |
 
-The full installer links every executable helper from `bin/` into the configured `--bin-dir` path. The remote relay installer links the remote helper set only. Remote relay installs are intentionally smaller than full installs, so commands such as `up-v1`, `project`, and `audit` are available from the full local stack, not from standalone remote relay packages.
+The full installer links every executable helper from `bin/` into the configured `--bin-dir` path. The remote relay installer links the remote helper set only. Remote relay installs are intentionally smaller than full installs, so commands such as `resume-id`, `audit`, and `sync-skills` are available from the full local stack, not from standalone remote relay packages.
 
 ## Uninstallation
 
@@ -255,7 +255,7 @@ Most local configuration lives in `.env`. The installer creates it from `.env.ex
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `AGENTCHAT_HOMEDIR` | `~/.agentchat` | Agent home root |
+| `AGENTCHAT_HOMEDIR` | `~/.agentchat` | Root of per-agent state dirs (`agents/agent_<name>/state`: agent token, MCP pid) |
 | `AGENTCHAT_AGENT_TOKEN_MODE` | `hard` in `.env.example` | Per-agent token enforcement mode |
 | `AGENT_IDLE_THRESHOLD_MS` | `20000` | Idle threshold for push delivery |
 | `AGENT_SCOPE_MONITOR_ENABLED` | `true` | Enable local resource monitoring |
@@ -300,7 +300,7 @@ Most local configuration lives in `.env`. The installer creates it from `.env.ex
 Common commands:
 
 ```bash
-agentchat up-v1 alice codex --project "$HOME/projects/example" --project-mode symlink --fresh
+agentchat up alice "$HOME/projects/example" codex --fresh
 agentchat ls
 agentchat send alice "status?"
 agentchat down alice

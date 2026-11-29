@@ -34,7 +34,7 @@ Most files here are managed by root-level generators/sync checks:
 
 - New unified CLI: `agentchat`
 - Legacy commands (`agent-up`, `agent-down`, `agent-send`, etc.) are deprecated wrappers that forward to `agentchat` with a warning.
-- Remote `agentchat` only advertises commands included in this package. Central checkout commands such as `up-v1`, `project`, `resume-id`, `audit`, `sync-skills`, and `check-mcp` are intentionally not packaged here.
+- Remote `agentchat` only advertises commands included in this package. Central checkout commands such as `resume-id`, `audit`, `sync-skills`, and `check-mcp` are intentionally not packaged here.
 
 Examples:
 - `agentchat up <name> <path> [claude|codex] [--allow-shared-workspace]`

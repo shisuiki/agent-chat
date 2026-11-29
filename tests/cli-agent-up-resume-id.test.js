@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, test } from 'vitest';
@@ -25,49 +25,17 @@ function setupSandbox() {
   const fakeBin = path.join(tmp, 'bin');
   const cliRoot = path.join(tmp, 'agent-chat');
   const cliBinDir = path.join(cliRoot, 'bin');
-  const cliScriptsDir = path.join(cliRoot, 'scripts');
   const workdir = path.join(tmp, 'workdir');
   const tmuxLog = path.join(tmp, 'tmux.log');
   mkdirSync(path.join(runtimeDir, 'data', 'agents'), { recursive: true });
   mkdirSync(path.join(homeDir, '.codex', 'sessions'), { recursive: true });
   mkdirSync(fakeBin, { recursive: true });
   mkdirSync(cliBinDir, { recursive: true });
-  mkdirSync(cliScriptsDir, { recursive: true });
   mkdirSync(workdir, { recursive: true });
   copyFileSync(path.join(REPO_ROOT, 'bin', 'agentchat'), path.join(cliBinDir, 'agentchat'));
   copyFileSync(path.join(REPO_ROOT, 'bin', 'agent-up'), path.join(cliBinDir, 'agent-up'));
-  copyFileSync(path.join(REPO_ROOT, 'bin', 'agent-up-v1'), path.join(cliBinDir, 'agent-up-v1'));
   chmodSync(path.join(cliBinDir, 'agentchat'), 0o755);
   chmodSync(path.join(cliBinDir, 'agent-up'), 0o755);
-  chmodSync(path.join(cliBinDir, 'agent-up-v1'), 0o755);
-  writeFileSync(path.join(cliScriptsDir, 'provision-v1-agent-home.js'), `#!/usr/bin/env node
-import { mkdirSync, writeFileSync } from 'fs';
-import path from 'path';
-
-const args = process.argv.slice(2);
-let name = '';
-let type = 'claude';
-let home = path.join(process.env.HOME || process.cwd(), '.agentchat');
-for (let i = 0; i < args.length; i += 1) {
-  if (args[i] === '--name') name = args[++i] || '';
-  else if (args[i] === '--type') type = args[++i] || type;
-  else if (args[i] === '--home') home = args[++i] || home;
-  else if (args[i].startsWith('--') && i + 1 < args.length && !args[i + 1].startsWith('--')) i += 1;
-}
-if (!name) process.exit(2);
-const agentId = 'agent_' + name;
-const homeDir = path.join(home, 'agents', agentId);
-const stateDir = path.join(homeDir, 'state');
-const workdir = path.join(homeDir, 'workdir');
-const agentJsonPath = path.join(homeDir, 'agent.json');
-mkdirSync(stateDir, { recursive: true });
-mkdirSync(workdir, { recursive: true });
-writeFileSync(agentJsonPath, JSON.stringify({ name, id: agentId, type, workdir, stateDir }, null, 2));
-process.stdout.write(JSON.stringify({
-  paths: { homeDir, stateDir, workdir, agentId, agentJsonPath },
-}));
-`);
-
   writeExecutable(path.join(fakeBin, 'curl'), `#!/usr/bin/env bash
 set -euo pipefail
 method="GET"
@@ -368,47 +336,47 @@ describe('agentchat up --resume-id', () => {
     expect(existsSync(path.join(runtimeDir, 'data', 'agents', agentName, 'tmp', 'launch-claude.sh'))).toBe(false);
   });
 
-  test('up-v1 rejects --resume-id with --fresh before provisioning', () => {
-    const { agentchatBin, env, homeDir } = setupSandbox();
-    const result = runCliFail(agentchatBin, [
-      'up-v1',
-      'v1new',
-      'codex',
-      '--resume-id',
-      '11111111-2222-3333-4444-555555555555',
-      '--fresh',
-      '--home',
-      path.join(homeDir, 'agentchat-home'),
-    ], env);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain('--resume-id cannot be combined with --fresh');
-    expect(existsSync(path.join(homeDir, 'agentchat-home', 'agents', 'agent_v1new'))).toBe(false);
-  });
+  test('former home-layout agent resumes in its recorded workdir without re-provisioning', () => {
+    const { agentchatBin, env, runtimeDir, homeDir, tmuxLog } = setupSandbox();
+    const agentName = 'former';
+    const sessionId = 'eeeeeeee-ffff-1111-2222-333333333333';
+    const agentHome = path.join(homeDir, '.agentchat', 'agents', 'agent_former');
+    const stateDir = path.join(agentHome, 'state');
+    const workdir = path.join(agentHome, 'workdir');
+    const dataDir = path.join(runtimeDir, 'data', 'agents', agentName);
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workdir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(path.join(stateDir, 'resume-id'), `${sessionId}\n`);
+    writeFileSync(path.join(stateDir, 'agent-token'), 'former-token\n');
+    writeFileSync(path.join(agentHome, 'agent.json'), JSON.stringify({ name: agentName, id: 'agent_former', layoutVersion: 1 }));
+    symlinkSync(path.join(stateDir, 'resume-id'), path.join(dataDir, 'resume-id'));
+    writeFileSync(path.join(dataDir, 'meta.json'), JSON.stringify({
+      name: agentName,
+      type: 'codex',
+      path: workdir,
+      workdir,
+      homeDir: agentHome,
+      stateDir,
+      agentModelVersion: '1.1',
+      layoutVersion: 1,
+      runtimeProfile: { primary: { framework: 'claude', model: 'profile-model', apiKey: 'secret' } },
+    }, null, 2));
+    seedCodexSession(homeDir, workdir, sessionId, agentName);
+    const homeEntriesBefore = readdirSync(agentHome).sort();
 
-  test('up-v1 passes explicit resume-id through the v1 state symlink', () => {
-    const { agentchatBin, env, runtimeDir, homeDir } = setupSandbox();
-    const v1HomeRoot = path.join(homeDir, 'agentchat-home');
-    const v1Workdir = path.join(v1HomeRoot, 'agents', 'agent_v1new', 'workdir');
-    const v1StateDir = path.join(v1HomeRoot, 'agents', 'agent_v1new', 'state');
-    const sessionId = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
-    seedCodexSession(homeDir, v1Workdir, sessionId, 'v1new');
+    const out = runCli(agentchatBin, ['up', agentName], env);
 
-    const out = runCli(agentchatBin, [
-      'up-v1',
-      'v1new',
-      'codex',
-      '--resume-id',
-      sessionId,
-      '--home',
-      v1HomeRoot,
-    ], env);
-
-    const compatDir = path.join(runtimeDir, 'data', 'agents', 'v1new');
-    expect(readFileSync(path.join(v1StateDir, 'resume-id'), 'utf-8').trim()).toBe(sessionId);
-    expect(readFileSync(path.join(compatDir, 'resume-id'), 'utf-8').trim()).toBe(sessionId);
-    expect(JSON.parse(readFileSync(path.join(compatDir, 'meta.json'), 'utf-8')).sessionId).toBe(sessionId);
-    expect(readFileSync(path.join(compatDir, 'tmp', 'launch-codex.sh'), 'utf-8')).toContain(`exec codex resume ${sessionId}`);
-    expect(out).toContain('Provisioned v1 agent home:');
     expect(out).toContain(`Resuming codex session: ${sessionId}`);
+    expect(out).toContain(`launched in ${workdir}`);
+    const launchScript = readFileSync(path.join(dataDir, 'tmp', 'launch-codex.sh'), 'utf-8');
+    expect(launchScript).toContain(`exec codex resume ${sessionId}`);
+    expect(launchScript).not.toContain('profile-model');
+    const launchEnv = readFileSync(path.join(dataDir, 'launch-env.sh'), 'utf-8');
+    expect(launchEnv).toContain(`export AGENTCHAT_AGENT_STATE_DIR=${stateDir}`);
+    expect(launchEnv).not.toContain('ANTHROPIC_API_KEY');
+    expect(readFileSync(tmuxLog, 'utf-8')).toContain('launch-codex.sh');
+    expect(readdirSync(agentHome).sort()).toEqual(homeEntriesBefore);
+    expect(readFileSync(path.join(stateDir, 'agent-token'), 'utf-8')).toBe('former-token\n');
   });
 });

@@ -1,11 +1,11 @@
 import express from 'express';
-import { readFile as readFileAsync, open, stat as statAsync, appendFile } from 'fs/promises';
-import { appendFileSync, writeFileSync, readFileSync, existsSync, mkdirSync, lstatSync, rmSync, unlinkSync, readdirSync, renameSync } from 'fs';
+import { readFile as readFileAsync, open, appendFile } from 'fs/promises';
+import { appendFileSync, writeFileSync, readFileSync, existsSync, mkdirSync, unlinkSync, readdirSync, renameSync } from 'fs';
 import { execFile } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { promisify } from 'util';
-import { defaultAgentchatHomeDir, resolveAgentDocsPaths, resolveV1ManifestForAgent } from './lib/agent-home-v1.js';
+import { defaultAgentchatHomeDir } from './lib/agent-state-dir.js';
 import { detectPaneBusyState } from './lib/pane-activity.js';
 import { assertRuntimeDir, isLocalAgentServer as isLocalServerIdentity, resolveLocalServerId } from './lib/runtime-dir-guard.js';
 import { enforceStartupConfig } from './lib/startup-config.js';
@@ -1159,12 +1159,6 @@ function loadLocalAgentMeta(name) {
   return { metaPath, meta: null };
 }
 
-function loadV1Manifest(name, localMeta = null) {
-  const manifest = resolveV1ManifestForAgent(name, localMeta, process.env);
-  if (manifest) return manifest;
-  return null;
-}
-
 async function readTextFilePayload(filePath, options = {}) {
   const tailLines = Number(options.tailLines) > 0 ? Number(options.tailLines) : 0;
   if (!filePath) {
@@ -1193,12 +1187,26 @@ async function readTextFilePayload(filePath, options = {}) {
   }
 }
 
-async function buildAgentDocsPayload(agentName, workspacePath, v1Manifest = null) {
-  const resolved = resolveAgentDocsPaths(agentName, workspacePath || AGENTCHAT_HOMEDIR, {
-    cwd: REPO_ROOT,
-    v1Manifest,
-    includeWorkspaceFlatDocs: v1Manifest?.workdir ? true : false,
-  });
+function pickAgentsDocFile(docsRoot) {
+  const lower = path.join(docsRoot, 'agents.md');
+  const upper = path.join(docsRoot, 'AGENTS.md');
+  if (existsSync(lower)) return lower;
+  if (existsSync(upper)) return upper;
+  return lower;
+}
+
+function resolveAgentDocsPaths(agentName, workspacePath) {
+  const roots = [...new Set([workspacePath, REPO_ROOT].map(root => path.join(root, 'docs', agentName)))];
+  for (const docsRoot of roots) {
+    const agentsPath = pickAgentsDocFile(docsRoot);
+    const planPath = path.join(docsRoot, 'plan.md');
+    if (existsSync(agentsPath) || existsSync(planPath)) return { docsRoot, agentsPath, planPath };
+  }
+  return { docsRoot: roots[0], agentsPath: pickAgentsDocFile(roots[0]), planPath: path.join(roots[0], 'plan.md') };
+}
+
+async function buildAgentDocsPayload(agentName, workspacePath) {
+  const resolved = resolveAgentDocsPaths(agentName, workspacePath || AGENTCHAT_HOMEDIR);
   const progressPath = path.join(resolved.docsRoot, 'progress.md');
   const [agentsDoc, planDoc, progressDoc] = await Promise.all([
     readTextFilePayload(resolved.agentsPath),
@@ -1219,348 +1227,6 @@ async function buildAgentDocsPayload(agentName, workspacePath, v1Manifest = null
   };
 }
 
-function writeV1Manifest(manifestPath, next) {
-  const dir = path.dirname(manifestPath);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(manifestPath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
-}
-
-function sanitizeManagedProjects(raw) {
-  if (!Array.isArray(raw)) return [];
-  const out = [];
-  const seen = new Set();
-  for (const row of raw) {
-    if (!row || typeof row !== 'object') continue;
-    const name = String(row.name || '').trim();
-    const projectPath = String(row.path || '').trim();
-    if (!name || !projectPath) continue;
-    const abs = path.resolve(projectPath);
-    const source = String(row.source || 'unknown').trim() || 'unknown';
-    const originPath = row.originPath ? path.resolve(String(row.originPath)) : null;
-    const key = `${name}\n${abs}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ name, path: abs, source, originPath });
-  }
-  return out;
-}
-
-function syncLocalAgentMetaFromManifest(name, metaPath, localMeta, manifest, human = null) {
-  if (!metaPath) return null;
-  const nextHuman = (human && typeof human === 'object')
-    ? human
-    : ((manifest?.human && typeof manifest.human === 'object') ? manifest.human : {});
-  const mergedMeta = {
-    ...(localMeta && typeof localMeta === 'object' ? localMeta : {}),
-    name,
-    type: manifest?.type || (localMeta?.type || null),
-    path: manifest?.workdir || (localMeta?.path || null),
-    agentModelVersion: manifest?.agentModelVersion || '1.0',
-    layoutVersion: Number(manifest?.layoutVersion) || 1,
-    agentId: manifest?.id || null,
-    homeDir: manifest?.homeDir || null,
-    workdir: manifest?.workdir || null,
-    stateDir: manifest?.stateDir || null,
-    agentJsonPath: manifest?.agentJsonPath || (manifest?.homeDir ? path.join(manifest.homeDir, 'agent.json') : null),
-    managedProjects: Array.isArray(manifest?.managedProjects) ? manifest.managedProjects : [],
-    human: nextHuman,
-    runtimeProfile: normalizeRuntimeProfileMeta(manifest?.runtimeProfile),
-  };
-  mkdirSync(path.dirname(metaPath), { recursive: true });
-  writeFileSync(metaPath, `${JSON.stringify(mergedMeta, null, 2)}\n`, 'utf-8');
-  return mergedMeta;
-}
-
-function normalizeHumanSyncMeta(value) {
-  return {
-    owner: normalizeMetaText(value?.owner, 256),
-  };
-}
-
-function buildExpectedBackendAgentHomeState(name, manifest, human = null) {
-  const nextHuman = (human && typeof human === 'object')
-    ? human
-    : ((manifest?.human && typeof manifest?.human === 'object') ? manifest.human : {});
-  return {
-    name,
-    agentModelVersion: manifest?.agentModelVersion || '1.0',
-    layoutVersion: Number(manifest?.layoutVersion) || 1,
-    agentId: manifest?.id || null,
-    homeDir: manifest?.homeDir || null,
-    workdir: manifest?.workdir || null,
-    stateDir: manifest?.stateDir || null,
-    managedProjects: Array.isArray(manifest?.managedProjects) ? sanitizeManagedProjects(manifest.managedProjects) : [],
-    human: normalizeHumanSyncMeta(nextHuman),
-    runtimeProfile: normalizeRuntimeProfileMeta(manifest?.runtimeProfile),
-  };
-}
-
-function normalizeBackendAgentHomeState(agent, fallbackName = null) {
-  if (!agent || typeof agent !== 'object') return null;
-  return {
-    name: normalizeMetaText(agent.name, 256) || normalizeMetaText(fallbackName, 256) || null,
-    agentModelVersion: agent?.agentModelVersion || '1.0',
-    layoutVersion: Number(agent?.layoutVersion) || 1,
-    agentId: agent?.agentId || null,
-    homeDir: agent?.homeDir || null,
-    workdir: agent?.workdir || null,
-    stateDir: agent?.stateDir || null,
-    managedProjects: Array.isArray(agent?.managedProjects) ? sanitizeManagedProjects(agent.managedProjects) : [],
-    human: normalizeHumanSyncMeta(agent?.human),
-    runtimeProfile: normalizeRuntimeProfileMeta(agent?.runtimeProfile),
-  };
-}
-
-function summarizeBackendStateMismatches(expected, actual) {
-  const fields = [
-    'agentModelVersion',
-    'layoutVersion',
-    'agentId',
-    'homeDir',
-    'workdir',
-    'stateDir',
-    'managedProjects',
-    'human',
-    'runtimeProfile',
-  ];
-  const mismatches = [];
-  for (const field of fields) {
-    const expectedJson = JSON.stringify(expected?.[field] ?? null);
-    const actualJson = JSON.stringify(actual?.[field] ?? null);
-    if (expectedJson === actualJson) continue;
-    mismatches.push({
-      field,
-      expected: expected?.[field] ?? null,
-      actual: actual?.[field] ?? null,
-    });
-  }
-  return mismatches;
-}
-
-async function syncBackendAgentHomeState(name, manifest, human = null) {
-  const payload = buildExpectedBackendAgentHomeState(name, manifest, human);
-  const summarizeFailure = async (res, mode, extra = {}) => {
-    let detail = `${mode} ${res.status}`;
-    try {
-      const text = String(await res.text()).trim();
-      if (text) detail = `${detail}: ${text.slice(0, 500)}`;
-    } catch {
-      // ignore response-body read failures
-    }
-    return {
-      ok: false,
-      status: 'failed',
-      stale: true,
-      method: mode,
-      httpStatus: res.status,
-      detail,
-      ...extra,
-    };
-  };
-  const verifyReadback = async (baseResult = {}) => {
-    let readbackRes;
-    try {
-      readbackRes = await backendFetch(`${BACKEND_V2_URL}/api/agents/${encodeURIComponent(name)}`);
-    } catch (e) {
-      return {
-        ok: false,
-        status: 'failed',
-        stale: true,
-        method: baseResult.method || 'readback',
-        httpStatus: baseResult.httpStatus ?? null,
-        patchStatus: baseResult.patchStatus,
-        readbackStatus: null,
-        detail: `readback fetch failed: ${e?.message || 'backend readback failed'}`,
-      };
-    }
-    if (!readbackRes.ok) {
-      return await summarizeFailure(readbackRes, baseResult.method || 'readback', {
-        httpStatus: baseResult.httpStatus ?? null,
-        patchStatus: baseResult.patchStatus,
-        readbackStatus: readbackRes.status,
-      });
-    }
-    let body = null;
-    try {
-      body = await readbackRes.json();
-    } catch {
-      return {
-        ok: false,
-        status: 'failed',
-        stale: true,
-        method: baseResult.method || 'readback',
-        httpStatus: baseResult.httpStatus ?? null,
-        patchStatus: baseResult.patchStatus,
-        readbackStatus: readbackRes.status,
-        detail: 'readback returned invalid json',
-      };
-    }
-    const actual = normalizeBackendAgentHomeState(body, name);
-    if (!actual) {
-      return {
-        ok: false,
-        status: 'failed',
-        stale: true,
-        method: baseResult.method || 'readback',
-        httpStatus: baseResult.httpStatus ?? null,
-        patchStatus: baseResult.patchStatus,
-        readbackStatus: readbackRes.status,
-        detail: 'readback returned invalid agent payload',
-      };
-    }
-    const mismatches = summarizeBackendStateMismatches(payload, actual);
-    if (mismatches.length > 0) {
-      return {
-        ok: false,
-        status: 'failed',
-        stale: true,
-        method: baseResult.method || 'readback',
-        httpStatus: baseResult.httpStatus ?? null,
-        patchStatus: baseResult.patchStatus,
-        readbackStatus: readbackRes.status,
-        mismatches,
-        detail: `readback mismatch: ${mismatches.map(row => row.field).join(', ')}`,
-      };
-    }
-    return {
-      ok: true,
-      status: baseResult.status || 'synced',
-      stale: false,
-      method: baseResult.method || 'readback',
-      httpStatus: baseResult.httpStatus ?? null,
-      patchStatus: baseResult.patchStatus,
-      readbackStatus: readbackRes.status,
-    };
-  };
-  try {
-    const patchRes = await backendFetch(`${BACKEND_V2_URL}/api/agents/${encodeURIComponent(name)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (patchRes.ok) {
-      return await verifyReadback({
-        status: 'synced',
-        method: 'patch',
-        httpStatus: patchRes.status,
-      });
-    }
-    if (patchRes.status !== 404) {
-      return await summarizeFailure(patchRes, 'patch');
-    }
-    const postRes = await backendFetch(`${BACKEND_V2_URL}/api/agents`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (postRes.ok) {
-      return await verifyReadback({
-        status: 'created',
-        method: 'post',
-        httpStatus: postRes.status,
-        patchStatus: patchRes.status,
-      });
-    }
-    return await summarizeFailure(postRes, 'post', { patchStatus: patchRes.status });
-  } catch (e) {
-    return {
-      ok: false,
-      status: 'failed',
-      stale: true,
-      method: 'transport',
-      httpStatus: null,
-      detail: e?.message || 'backend sync failed',
-    };
-  }
-}
-
-function buildProjectsControlPayload(name, manifest) {
-  const nextHuman = (manifest?.human && typeof manifest.human === 'object') ? manifest.human : {};
-  return {
-    ok: true,
-    agent: name,
-    writable: true,
-    v1: true,
-    projectRoot: manifest?.workdir ? path.join(manifest.workdir, 'projects') : null,
-    manifestPath: manifest?.agentJsonPath || (manifest?.homeDir ? path.join(manifest.homeDir, 'agent.json') : null),
-    managedProjects: Array.isArray(manifest?.managedProjects) ? manifest.managedProjects : [],
-  };
-}
-
-function isSubpathOf(parentDir, candidatePath) {
-  const parent = path.resolve(String(parentDir || ''));
-  const candidate = path.resolve(String(candidatePath || ''));
-  if (!parent || !candidate) return false;
-  const rel = path.relative(parent, candidate);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-function buildProvisionArgsForManifest(manifest, localMeta = null, options = {}) {
-  const homeRoot = path.dirname(path.dirname(manifest.homeDir));
-  const args = [
-    path.join(REPO_ROOT, 'scripts', 'provision-v1-agent-home.js'),
-    '--name', manifest.name,
-    '--type', manifest.type || (localMeta?.type || 'claude'),
-    '--agent-id', manifest.id,
-    '--home', homeRoot,
-  ];
-  if (options.projectPath) {
-    args.push('--project', options.projectPath);
-  }
-  if (options.projectMode) {
-    args.push('--project-mode', options.projectMode);
-  }
-  if (options.projectName) {
-    args.push('--project-name', options.projectName);
-  }
-  return { args, homeRoot };
-}
-
-async function runProvisionForManifest(manifest, localMeta = null, options = {}) {
-  const { args, homeRoot } = buildProvisionArgsForManifest(manifest, localMeta, options);
-  const { stdout = '' } = await execFileAsyncImpl(process.execPath, args, {
-    cwd: REPO_ROOT,
-    encoding: 'utf-8',
-    env: {
-      ...process.env,
-      AGENTCHAT_HOMEDIR: homeRoot,
-    },
-    timeout: 30_000,
-  });
-  return JSON.parse(String(stdout || '{}'));
-}
-
-function buildWorkspaceEntryMigrationPayload(name, manifest, provisionPayload = null) {
-  const workdir = manifest?.workdir || null;
-  const docsDir = workdir ? path.join(workdir, 'docs') : null;
-  return {
-    ok: true,
-    agent: name,
-    manifestPath: manifest?.agentJsonPath || (manifest?.homeDir ? path.join(manifest.homeDir, 'agent.json') : null),
-    workdir,
-    rootClaudePath: workdir ? path.join(workdir, 'CLAUDE.md') : null,
-    rootAgentsPath: workdir ? path.join(workdir, 'AGENTS.md') : null,
-    docsClaudePath: docsDir ? path.join(docsDir, 'CLAUDE.md') : null,
-    docsAgentsPath: docsDir ? path.join(docsDir, 'AGENTS.md') : null,
-    workspaceSync: provisionPayload?.workspaceSync || null,
-  };
-}
-
-function removeManagedProjectPath(projectPath) {
-  if (!existsSync(projectPath)) return 'already-missing';
-  const stat = lstatSync(projectPath);
-  if (stat.isSymbolicLink()) {
-    unlinkSync(projectPath);
-    return 'unlinked';
-  }
-  if (stat.isDirectory()) {
-    rmSync(projectPath, { recursive: true, force: false });
-    return 'removed-directory';
-  }
-  unlinkSync(projectPath);
-  return 'removed-file';
-}
-
 function normalizeMetaText(value, maxLen = 4000) {
   if (value === null || value === undefined) return null;
   if (typeof value !== 'string') return null;
@@ -1569,30 +1235,10 @@ function normalizeMetaText(value, maxLen = 4000) {
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
 }
 
-function normalizeRuntimeProfileRole(value) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const framework = normalizeMetaText(value.framework, 32);
-  const provider = normalizeMetaText(value.provider, 64);
-  const model = normalizeMetaText(value.model, 256);
-  const reasoning = normalizeMetaText(value.reasoning, 64);
-  const extraArgs = normalizeMetaText(value.extraArgs, 4000);
-  if (!framework && !provider && !model && !reasoning && !extraArgs) return null;
+function normalizeHumanSyncMeta(value) {
   return {
-    framework: framework || null,
-    provider: provider || null,
-    model: model || null,
-    reasoning: reasoning || null,
-    ...(extraArgs ? { extraArgs } : {}),
+    owner: normalizeMetaText(value?.owner, 256),
   };
-}
-
-function normalizeRuntimeProfileMeta(value) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const primary = normalizeRuntimeProfileRole(value.primary);
-  if (!primary) return null;
-  return { primary };
 }
 
 app.get('/api/agents/detail/:name', async (req, res) => {
@@ -1601,7 +1247,6 @@ app.get('/api/agents/detail/:name', async (req, res) => {
 
   const detail = { name, homeRoot: AGENTCHAT_HOMEDIR };
   const { metaPath, meta: localMeta } = loadLocalAgentMeta(name);
-  const v1Manifest = loadV1Manifest(name, localMeta);
 
   // From backend-v2
   try {
@@ -1612,15 +1257,8 @@ app.get('/api/agents/detail/:name', async (req, res) => {
       detail.groups = agent.groups || [];
       detail.server = agent.server || null;
       detail.tmux = agent.tmux || null;
-      detail.agentModelVersion = agent.agentModelVersion || null;
-      detail.layoutVersion = Number(agent.layoutVersion) || null;
-      detail.agentId = agent.agentId || null;
-      detail.homeDir = agent.homeDir || null;
       detail.workdir = agent.workdir || null;
-      detail.stateDir = agent.stateDir || null;
-      detail.managedProjects = Array.isArray(agent.managedProjects) ? agent.managedProjects : [];
       detail.human = (agent.human && typeof agent.human === 'object') ? agent.human : {};
-      detail.runtimeProfile = normalizeRuntimeProfileMeta(agent.runtimeProfile);
       detail.role = agent.role || null;
     }
   } catch (e) {
@@ -1636,33 +1274,7 @@ app.get('/api/agents/detail/:name', async (req, res) => {
     detail.extraArgs = localMeta.extraArgs || null;
     detail.lastUp = localMeta.lastUp || null;
     detail.lastDown = localMeta.lastDown || null;
-    detail.agentModelVersion = detail.agentModelVersion || localMeta.agentModelVersion || null;
-    detail.layoutVersion = detail.layoutVersion || Number(localMeta.layoutVersion) || null;
-    detail.agentId = detail.agentId || localMeta.agentId || null;
-    detail.homeDir = detail.homeDir || localMeta.homeDir || null;
     detail.workdir = detail.workdir || localMeta.workdir || null;
-    detail.stateDir = detail.stateDir || localMeta.stateDir || null;
-    detail.runtimeProfile = detail.runtimeProfile || normalizeRuntimeProfileMeta(localMeta.runtimeProfile);
-  }
-
-  if (v1Manifest) {
-    detail.v1 = true;
-    detail.agentJsonPath = v1Manifest.agentJsonPath || path.join(v1Manifest.homeDir, 'agent.json');
-    detail.agentType = v1Manifest.type || detail.agentType || null;
-    detail.path = v1Manifest.workdir || detail.path || null;
-    detail.agentModelVersion = v1Manifest.agentModelVersion || detail.agentModelVersion || '1.0';
-    detail.layoutVersion = Number(v1Manifest.layoutVersion) || detail.layoutVersion || 1;
-    detail.agentId = v1Manifest.id || detail.agentId || null;
-    detail.homeDir = v1Manifest.homeDir || detail.homeDir || null;
-    detail.workdir = v1Manifest.workdir || detail.workdir || null;
-    detail.stateDir = v1Manifest.stateDir || detail.stateDir || null;
-    detail.managedProjects = Array.isArray(v1Manifest.managedProjects) ? v1Manifest.managedProjects : [];
-    detail.human = (v1Manifest.human && typeof v1Manifest.human === 'object')
-      ? v1Manifest.human
-      : (detail.human || {});
-    detail.runtimeProfile = normalizeRuntimeProfileMeta(v1Manifest.runtimeProfile);
-  } else {
-    detail.v1 = false;
   }
 
   const humanMeta = (detail.human && typeof detail.human === 'object') ? detail.human : {};
@@ -1676,10 +1288,7 @@ app.get('/api/agents/detail/:name', async (req, res) => {
   }
 
   // Parallel: resume-id, agent type probe, docs payload
-  const resumeRoot = detail.v1 && detail.stateDir
-    ? detail.stateDir
-    : path.join(AGENTS_DATA_DIR, name);
-  const docsWorkspacePath = detail.workdir || v1Manifest?.workdir || AGENTCHAT_HOMEDIR;
+  const resumeRoot = path.join(AGENTS_DATA_DIR, name);
   const needsTypeProbe = detail.tmux && isLocalAgentServer(detail.server) && !detail.agentType;
 
   const [resumeResult, typeResult, docsResult] = await Promise.allSettled([
@@ -1702,7 +1311,7 @@ app.get('/api/agents/detail/:name', async (req, res) => {
           })
           .catch(e => { console.debug(`[server] agent type probe skipped for ${name}: ${e.message}`); return null; })
       : Promise.resolve(null),
-    buildAgentDocsPayload(name, docsWorkspacePath, v1Manifest),
+    buildAgentDocsPayload(name, detail.workdir),
   ]);
 
   detail.resumeId = resumeResult.status === 'fulfilled' ? resumeResult.value : null;
@@ -1827,32 +1436,6 @@ app.patch('/api/agents/:name', async (req, res) => {
   }
 });
 
-app.post('/api/agents/create', async (req, res) => {
-  const body = req.body || {};
-  if (!body.name || !/^[\w\-]+$/.test(body.name)) return res.status(400).json({ error: 'invalid agent name' });
-  try {
-    const check = await backendFetch(`${BACKEND_V2_URL}/api/agents/${encodeURIComponent(body.name)}`);
-    if (check.ok) {
-      const existing = await check.json();
-      if (existing && existing.name) {
-        return res.status(409).json({ error: 'agent already exists' });
-      }
-    }
-  } catch {}
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/agents`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const data = await r.json();
-    if (!r.ok) return res.status(r.status).json(data);
-    res.json(data);
-  } catch (e) {
-    res.status(502).json({ error: 'backend unreachable', detail: e.message });
-  }
-});
-
 app.post('/api/agents/:name/start', async (req, res) => {
   const name = req.params.name;
   if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
@@ -1868,242 +1451,6 @@ app.post('/api/agents/:name/start', async (req, res) => {
   } catch (e) {
     res.status(502).json({ error: 'backend unreachable', detail: e.message });
   }
-});
-
-app.patch('/api/agents/:name/home-metadata', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { metaPath, meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest) {
-    return res.status(404).json({ error: 'v1 agent manifest not found' });
-  }
-
-  const body = req.body || {};
-  const next = { ...manifest };
-  const nextHuman = {
-    ...((manifest?.human && typeof manifest.human === 'object') ? manifest.human : {}),
-    owner: normalizeMetaText(manifest?.human?.owner, 256),
-  };
-
-  if (Object.prototype.hasOwnProperty.call(body, 'owner')) {
-    nextHuman.owner = normalizeMetaText(body.owner, 256);
-  }
-  if (Object.prototype.hasOwnProperty.call(body, 'managedProjects')) {
-    next.managedProjects = sanitizeManagedProjects(body.managedProjects);
-  } else if (!Array.isArray(next.managedProjects)) {
-    next.managedProjects = [];
-  }
-  if (Object.prototype.hasOwnProperty.call(body, 'runtimeProfile')) {
-    const nextRuntimeProfile = normalizeRuntimeProfileMeta(body.runtimeProfile);
-    if (body.runtimeProfile !== null && !nextRuntimeProfile) {
-      return res.status(400).json({ error: 'invalid runtimeProfile payload' });
-    }
-    next.runtimeProfile = nextRuntimeProfile;
-  }
-
-  next.human = nextHuman;
-  next.updatedAt = new Date().toISOString();
-  writeV1Manifest(next.agentJsonPath || path.join(next.homeDir, 'agent.json'), next);
-
-  syncLocalAgentMetaFromManifest(name, metaPath, localMeta, next, nextHuman);
-  const backendSync = await syncBackendAgentHomeState(name, next, nextHuman);
-
-  return res.json({
-    ok: backendSync?.ok === true,
-    localWriteOk: true,
-    agent: name,
-    backendSync,
-    metadata: {
-      owner: nextHuman.owner,
-      managedProjects: Array.isArray(next.managedProjects) ? next.managedProjects : [],
-      agentModelVersion: next.agentModelVersion || '1.0',
-      layoutVersion: Number(next.layoutVersion) || 1,
-      agentId: next.id || null,
-      homeDir: next.homeDir || null,
-      workdir: next.workdir || null,
-      stateDir: next.stateDir || null,
-      manifestPath: next.agentJsonPath || path.join(next.homeDir, 'agent.json'),
-      runtimeProfile: normalizeRuntimeProfileMeta(next.runtimeProfile),
-    },
-  });
-});
-
-app.get('/api/agents/:name/projects', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest) {
-    return res.status(404).json({ error: 'v1 agent manifest not found' });
-  }
-  return res.json(buildProjectsControlPayload(name, manifest));
-});
-
-app.post('/api/agents/:name/projects/import', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { metaPath, meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest?.homeDir || !manifest?.workdir || !manifest?.id) {
-    return res.status(404).json({ error: 'v1 agent manifest not found' });
-  }
-
-  const body = req.body || {};
-  const sourceInput = String(body.sourcePath ?? body.projectPath ?? '').trim();
-  if (!sourceInput) {
-    return res.status(400).json({ error: 'sourcePath is required' });
-  }
-  const sourcePath = path.resolve(sourceInput);
-  let sourceStat = null;
-  try {
-    sourceStat = await statAsync(sourcePath);
-  } catch {
-    return res.status(400).json({ error: `source path does not exist: ${sourcePath}` });
-  }
-  if (!sourceStat.isDirectory()) {
-    return res.status(400).json({ error: `source path is not a directory: ${sourcePath}` });
-  }
-
-  const projectMode = String(body.mode ?? body.projectMode ?? 'copy').trim().toLowerCase();
-  if (projectMode !== 'copy' && projectMode !== 'symlink') {
-    return res.status(400).json({ error: 'mode must be copy or symlink' });
-  }
-  const projectName = normalizeMetaText(body.projectName ?? body.name, 256);
-  let provisionPayload = null;
-  try {
-    provisionPayload = await runProvisionForManifest(manifest, localMeta, {
-      projectPath: sourcePath,
-      projectMode,
-      projectName,
-    });
-  } catch (e) {
-    const stderr = String(e?.stderr || '').trim();
-    const stdout = String(e?.stdout || '').trim();
-    const detail = stderr || stdout || e?.message || 'project import failed';
-    const status = /already exists and differs/i.test(detail) ? 409 : 400;
-    return res.status(status).json({ ok: false, error: detail });
-  }
-
-  const next = loadV1Manifest(name, localMeta);
-  if (!next) {
-    return res.status(500).json({ ok: false, error: 'project import completed but manifest reload failed' });
-  }
-  syncLocalAgentMetaFromManifest(name, metaPath, localMeta, next);
-  const backendSync = await syncBackendAgentHomeState(name, next);
-  const importedProject = Array.isArray(next.managedProjects) && next.managedProjects.length
-    ? next.managedProjects[next.managedProjects.length - 1]
-    : null;
-
-  return res.json({
-    ...buildProjectsControlPayload(name, next),
-    ok: backendSync?.ok === true,
-    localWriteOk: true,
-    backendSync,
-    importedProject,
-    materialization: provisionPayload?.materialization || null,
-  });
-});
-
-app.post('/api/agents/:name/projects/remove', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { metaPath, meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest?.homeDir || !manifest?.workdir || !manifest?.id) {
-    return res.status(404).json({ error: 'v1 agent manifest not found' });
-  }
-
-  const body = req.body || {};
-  const projectName = normalizeMetaText(body.projectName ?? body.name, 256);
-  const projectPath = normalizeMetaText(body.projectPath ?? body.path, 4096);
-  if (!projectName && !projectPath) {
-    return res.status(400).json({ error: 'projectName or projectPath is required' });
-  }
-  const managedProjects = Array.isArray(manifest.managedProjects) ? manifest.managedProjects : [];
-  const matches = managedProjects.filter((row) => {
-    const nameMatch = projectName ? String(row?.name || '') === projectName : true;
-    const pathMatch = projectPath ? path.resolve(String(row?.path || '')) === path.resolve(projectPath) : true;
-    return nameMatch && pathMatch;
-  });
-  if (matches.length === 0) {
-    return res.status(404).json({ error: 'managed project not found' });
-  }
-  if (!projectPath && matches.length > 1) {
-    return res.status(409).json({ error: 'managed project selection is ambiguous' });
-  }
-  const target = matches[0];
-  const deleteFiles = body.deleteFiles === true;
-  const projectRoot = path.join(manifest.workdir, 'projects');
-  let fileAction = 'not-requested';
-  if (deleteFiles) {
-    if (!isSubpathOf(projectRoot, target.path)) {
-      return res.status(400).json({ error: 'deleteFiles is allowed only for paths under workdir/projects' });
-    }
-    try {
-      fileAction = removeManagedProjectPath(target.path);
-    } catch (e) {
-      return res.status(400).json({ ok: false, error: e?.message || 'project removal failed' });
-    }
-  }
-
-  const next = {
-    ...manifest,
-    managedProjects: managedProjects.filter((row) => !(String(row?.name || '') === String(target.name || '') && path.resolve(String(row?.path || '')) === path.resolve(String(target.path || '')))),
-    updatedAt: new Date().toISOString(),
-  };
-  writeV1Manifest(next.agentJsonPath || path.join(next.homeDir, 'agent.json'), next);
-  syncLocalAgentMetaFromManifest(name, metaPath, localMeta, next);
-  const backendSync = await syncBackendAgentHomeState(name, next);
-
-  return res.json({
-    ...buildProjectsControlPayload(name, next),
-    ok: backendSync?.ok === true,
-    localWriteOk: true,
-    backendSync,
-    removedProject: target,
-    deleteFiles,
-    fileAction,
-  });
-});
-
-app.post('/api/agents/:name/workspace/migrate-entry-files', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { metaPath, meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest?.homeDir || !manifest?.workdir || !manifest?.id) {
-    return res.status(404).json({ error: 'v1 agent manifest not found' });
-  }
-
-  let provisionPayload = null;
-  try {
-    provisionPayload = await runProvisionForManifest(manifest, localMeta);
-  } catch (e) {
-    const stderr = String(e?.stderr || '').trim();
-    const stdout = String(e?.stdout || '').trim();
-    const detail = stderr || stdout || e?.message || 'workspace migration failed';
-    return res.status(400).json({ ok: false, error: detail });
-  }
-
-  const next = loadV1Manifest(name, localMeta);
-  if (!next) {
-    return res.status(500).json({ ok: false, error: 'workspace migration completed but manifest reload failed' });
-  }
-  syncLocalAgentMetaFromManifest(name, metaPath, localMeta, next);
-  const backendSync = await syncBackendAgentHomeState(name, next);
-
-  return res.json({
-    ...buildWorkspaceEntryMigrationPayload(name, next, provisionPayload),
-    ok: backendSync?.ok === true,
-    localWriteOk: true,
-    backendSync,
-  });
 });
 
 app.get('/api/config/mcp', (_req, res) => {

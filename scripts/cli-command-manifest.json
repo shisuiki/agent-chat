@@ -5,8 +5,6 @@
       "commands": [
         { "command": "up", "target": "agent-up" },
         { "command": "register-tmux", "target": "agent-register-tmux" },
-        { "command": "up-v1", "target": "agent-up-v1", "aliases": ["v1-up"] },
-        { "command": "project", "target": "agent-project" },
         { "command": "down", "target": "agent-down" },
         { "command": "ls", "target": "agent-ls", "aliases": ["list"] },
         { "command": "resume-id", "target": "agent-resume-id" },
@@ -33,10 +31,6 @@
           "mustContain": ["Register an existing tmux session", "does not start a process", "global MCP server"]
         },
         {
-          "command": "up-v1",
-          "mustContain": ["--resume-id <uuid>", "options passed to agent-up"]
-        },
-        {
           "command": "service",
           "mustContain": ["Controls services on the current host only.", "remote relay service agent-chat-push-relay"]
         },
@@ -46,7 +40,7 @@
         },
         {
           "command": "ls",
-          "mustContain": ["Lists tmux sessions on the current runtime host.", "backend-registered agents and v1 manifests visible to this host"]
+          "mustContain": ["Lists tmux sessions on the current runtime host.", "down agents from local metadata and the backend registry"]
         },
         {
           "command": "down",
@@ -71,8 +65,6 @@
         { "command": "cli", "target": "agent-chat-cli", "aliases": ["admin"] }
       ],
       "unsupportedSmoke": [
-        "up-v1",
-        "project",
         "resume-id",
         "audit",
         "sync-skills",
@@ -97,7 +89,7 @@
         },
         {
           "command": "ls",
-          "mustContain": ["Lists tmux sessions on the current runtime host.", "backend-registered agents and v1 manifests visible to this host"]
+          "mustContain": ["Lists tmux sessions on the current runtime host.", "down agents from local metadata and the backend registry"]
         },
         {
           "command": "down",

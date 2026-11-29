@@ -7,7 +7,7 @@ function writeJson(filePath, value) {
   writeFileSync(filePath, JSON.stringify(value, null, 2));
 }
 
-function v1AgentIdFromName(name) {
+function agentStateDirName(name) {
   const normalized = String(name || '')
     .trim()
     .toLowerCase()
@@ -35,9 +35,9 @@ export async function createBackendTestContext(prefix, seed = {}) {
   writeJson(path.join(dataDir, '.msg_counter'), seed.msgCounter || 0);
   if (seed.agentTokens && typeof seed.agentTokens === 'object') {
     for (const [name, token] of Object.entries(seed.agentTokens)) {
-      const agentId = v1AgentIdFromName(name);
-      if (!agentId) continue;
-      const stateDir = path.join(runtimeDir, 'homes', 'agents', agentId, 'state');
+      const dirName = agentStateDirName(name);
+      if (!dirName) continue;
+      const stateDir = path.join(runtimeDir, 'homes', 'agents', dirName, 'state');
       mkdirSync(stateDir, { recursive: true });
       writeFileSync(path.join(stateDir, 'agent-token'), String(token));
     }

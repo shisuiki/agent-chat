@@ -202,10 +202,3 @@ agentchat sync-skills --check
 agentchat prune-agents --older-than-days 7
 agentchat prune-agents --older-than-days 7 --apply
 ```
-
-## 8) Agent Docs Coverage
-
-Validate role/boundary/current docs coverage:
-```bash
-npm run audit:agent-docs -- --active
-```

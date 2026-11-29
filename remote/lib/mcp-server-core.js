@@ -347,7 +347,7 @@ function memberTool(handler) {
 function normalizeWhoamiIdentity(me) {
   if (!me || typeof me !== 'object') return { name: AGENT_NAME };
   const out = {};
-  for (const key of ['name', 'role', 'type', 'agentId', 'layoutVersion', 'agentModelVersion']) {
+  for (const key of ['name', 'role', 'type']) {
     const value = me[key];
     if (value === null || value === undefined) continue;
     if (typeof value === 'string' && !value.trim()) continue;

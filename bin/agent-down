@@ -507,43 +507,9 @@ AGENT_META_DIR="$DATA_DIR/$NAME"
 mkdir -p "$AGENT_META_DIR"
 META_FILE="$AGENT_META_DIR/meta.json"
 
-V1_STATE_DIR=""
-if [ -f "$META_FILE" ]; then
-  V1_STATE_DIR=$(META_FILE="$META_FILE" python3 - <<'PY' 2>/dev/null || true
-import json
-import os
-import pathlib
-
-meta_path = pathlib.Path(os.environ["META_FILE"])
-try:
-    data = json.loads(meta_path.read_text(encoding="utf-8"))
-except Exception:
-    print("")
-    raise SystemExit(0)
-ver = str(data.get("agentModelVersion") or "").strip()
-state_dir = str(data.get("stateDir") or "").strip()
-if ver.startswith("1") and state_dir.startswith("/"):
-    print(state_dir)
-else:
-    print("")
-PY
-)
-fi
-
-AGENT_DATA="$AGENT_META_DIR"
-if [ -n "$V1_STATE_DIR" ]; then
-  AGENT_DATA="$V1_STATE_DIR"
-fi
-mkdir -p "$AGENT_DATA"
-
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
-ARCHIVE_DIR="$AGENT_DATA"
-if [ -n "$V1_STATE_DIR" ]; then
-  ARCHIVE_DIR="$AGENT_DATA/history"
-  mkdir -p "$ARCHIVE_DIR"
-fi
-ARCHIVE_FILE="$ARCHIVE_DIR/archive-$TIMESTAMP.txt"
-RESUME_FILE="$AGENT_DATA/resume-id"
+ARCHIVE_FILE="$AGENT_META_DIR/archive-$TIMESTAMP.txt"
+RESUME_FILE="$AGENT_META_DIR/resume-id"
 
 ensure_agent_not_active
 

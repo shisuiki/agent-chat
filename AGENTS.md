@@ -1,1 +1,0 @@
-docs/workspace-agents-md-template.md

@@ -7,7 +7,6 @@ import {
   openSync,
   readFileSync,
   readSync,
-  readdirSync,
   renameSync,
   rmSync,
   statSync,
@@ -48,7 +47,7 @@ import { AgentStateMachine, deriveStateFromLegacy, agentExpectsMcp } from './lib
 import { assertRuntimeDir, isLocalAgentServer, resolveLocalServerId } from './lib/runtime-dir-guard.js';
 import { enforceStartupConfig } from './lib/startup-config.js';
 import { NotificationRouter } from './lib/notification-router.js';
-import { readV1AgentManifest, defaultAgentchatHomeDir, allAgentHomeRoots } from './lib/agent-home-v1.js';
+import { allAgentHomeRoots } from './lib/agent-state-dir.js';
 import { detectPaneBusyState } from './lib/pane-activity.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -335,29 +334,6 @@ function normalizeAgentName(value) {
   return trimmed;
 }
 
-function normalizeAgentModelVersion(value) {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (trimmed.length > 32) return null;
-  return trimmed;
-}
-
-function normalizeLayoutVersion(value) {
-  if (value === null || value === undefined) return null;
-  const n = Number.parseInt(value, 10);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return n;
-}
-
-function normalizeAgentId(value) {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(trimmed)) return null;
-  return trimmed;
-}
-
 function normalizeOptionalText(value, maxLen = 4000) {
   if (value === null) return null;
   if (typeof value !== 'string') return null;
@@ -450,25 +426,6 @@ function blockedTierDebounceThreshold(tier) {
   }
 }
 
-function normalizeManagedProjects(value) {
-  if (!Array.isArray(value)) return [];
-  const out = [];
-  const seen = new Set();
-  for (const row of value) {
-    if (!row || typeof row !== 'object') continue;
-    const name = normalizeOptionalText(row.name, 128);
-    const projectPath = normalizeWorkspacePath(row.path);
-    if (!name || !projectPath) continue;
-    const source = normalizeOptionalText(row.source, 64) || 'unknown';
-    const originPath = normalizeWorkspacePath(row.originPath) || null;
-    const key = `${name}\n${projectPath}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ name, path: projectPath, source, originPath });
-  }
-  return out;
-}
-
 function normalizeHumanMeta(value, options = {}) {
   const raw = (value && typeof value === 'object') ? value : {};
   const preserveLegacy = options && options.preserveLegacy === true;
@@ -500,60 +457,6 @@ function mergeHumanMeta(existingValue, nextValue) {
 }
 
 const SHELL_METACHAR_RE = /[;&|`$(){}!\\<>]/;
-
-function normalizeRuntimeProfileRole(value) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const framework = normalizeOptionalText(value.framework, 32);
-  const provider = normalizeOptionalText(value.provider, 64);
-  const rawModel = normalizeOptionalText(value.model, 256);
-  const model = rawModel && SHELL_METACHAR_RE.test(rawModel) ? null : rawModel;
-  const reasoning = normalizeOptionalText(value.reasoning, 64);
-  const rawExtraArgs = normalizeOptionalText(value.extraArgs, 4000);
-  const extraArgs = rawExtraArgs && SHELL_METACHAR_RE.test(rawExtraArgs) ? null : rawExtraArgs;
-  const rawApiBaseUrl = normalizeOptionalText(value.apiBaseUrl, 512);
-  let apiBaseUrl = null;
-  if (rawApiBaseUrl) {
-    try {
-      const parsed = new URL(rawApiBaseUrl);
-      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('not http(s)');
-      if (parsed.username || parsed.password) throw new Error('credentials in URL');
-      apiBaseUrl = rawApiBaseUrl;
-    } catch { apiBaseUrl = null; }
-  }
-  const apiKey = normalizeOptionalText(value.apiKey, 256);
-  if (!framework && !provider && !model && !reasoning && !extraArgs && !apiBaseUrl && !apiKey) return null;
-  return {
-    framework: framework || null,
-    provider: provider || null,
-    model: model || null,
-    reasoning: reasoning || null,
-    ...(extraArgs ? { extraArgs } : {}),
-    ...(apiBaseUrl ? { apiBaseUrl } : {}),
-    ...(apiKey ? { apiKey } : {}),
-  };
-}
-
-function normalizeRuntimeProfile(value) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const primary = normalizeRuntimeProfileRole(value.primary);
-  if (!primary) return null;
-  return { primary };
-}
-
-function mergeRuntimeProfileApiKeys(newProfile, existingProfile) {
-  if (!newProfile) return newProfile;
-  if (!newProfile.primary.apiKey && existingProfile?.primary?.apiKey) {
-    newProfile.primary = { ...newProfile.primary, apiKey: existingProfile.primary.apiKey };
-  }
-  return newProfile;
-}
-
-function redactRuntimeProfileSecrets(profile) {
-  if (!profile?.primary?.apiKey) return profile;
-  return { ...profile, primary: { ...profile.primary, apiKey: true } };
-}
 
 function msgSeq(id) {
   if (typeof id !== 'string') return 0;
@@ -1261,15 +1164,8 @@ for (const agent of Object.values(agents)) {
   if (!Object.prototype.hasOwnProperty.call(agent, 'discoveredAt')) {
     agent.discoveredAt = agent.registeredAt || agent.lastSeen || Date.now();
   }
-  agent.agentModelVersion = normalizeAgentModelVersion(agent.agentModelVersion) || null;
-  agent.layoutVersion = normalizeLayoutVersion(agent.layoutVersion) || null;
-  agent.agentId = normalizeAgentId(agent.agentId) || null;
-  agent.homeDir = normalizeWorkspacePath(agent.homeDir) || null;
   agent.workdir = normalizeWorkspacePath(agent.workdir) || null;
-  agent.stateDir = normalizeWorkspacePath(agent.stateDir) || null;
-  agent.managedProjects = normalizeManagedProjects(agent.managedProjects);
   agent.human = normalizeHumanMeta(agent.human, { preserveLegacy: true });
-  agent.runtimeProfile = normalizeRuntimeProfile(agent.runtimeProfile);
   agent.kind = inferRecordKind(agent);
   if (agent.kind === 'human') {
     agent.online = false;
@@ -1284,76 +1180,6 @@ for (const agent of Object.values(agents)) {
   if (!agent.name) continue;
   const m = getAgentMachine(agent.name);
   agent.state = m.state;
-}
-
-// ── Startup reconciliation: agent home manifests ──────────────────────
-{
-  let reconciled = 0;
-  for (const agent of Object.values(agents)) {
-    if (!agent.name || !agent.homeDir) continue;
-    if (!isLocalAgentServer(normalizeServer(agent.server), LOCAL_SERVER_ID)) continue;
-    const manifestPath = path.join(agent.homeDir, 'agent.json');
-    try {
-      const manifest = readV1AgentManifest(manifestPath);
-      if (!manifest) continue;
-      let changed = false;
-      if (manifest.runtimeProfile && !agent.runtimeProfile) {
-        agent.runtimeProfile = normalizeRuntimeProfile(manifest.runtimeProfile);
-        if (agent.runtimeProfile) changed = true;
-      }
-      if (changed) reconciled++;
-    } catch { /* skip unreadable manifests */ }
-  }
-  if (reconciled > 0) {
-    saveJson('agents.json', agents);
-    console.log(`[startup] reconciled ${reconciled} agent(s) from home manifests`);
-  }
-}
-
-// ── Startup reconciliation: orphaned agent homes ──────────────────────
-{
-  let orphans = 0;
-  try {
-    for (const homeRoot of allAgentHomeRoots()) {
-      const agentsDir = path.join(homeRoot, 'agents');
-      if (!existsSync(agentsDir)) continue;
-      const entries = readdirSync(agentsDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const manifestPath = path.join(agentsDir, entry.name, 'agent.json');
-        const manifest = readV1AgentManifest(manifestPath);
-        if (!manifest || !manifest.name) continue;
-        if (agents[manifest.name]) continue;
-        const result = ensureAgentRecord(manifest.name, {
-          type: manifest.type || 'agent',
-          homeDir: manifest.homeDir,
-          workdir: manifest.workdir,
-          stateDir: manifest.stateDir,
-          agentModelVersion: manifest.agentModelVersion,
-          layoutVersion: manifest.layoutVersion,
-          agentId: manifest.id,
-          online: false,
-          offlineReason: 'orphan-discovered',
-          runtimeProfile: manifest.runtimeProfile,
-          identity: manifest.identity || null,
-          role: manifest.role || null,
-        });
-        if (!result) continue; // tombstoned — skip
-        const { agent: created } = result;
-        if (created) {
-          const m = getAgentMachine(manifest.name);
-          created.state = m.state;
-          orphans++;
-        }
-      }
-    }
-    if (orphans > 0) {
-      saveJson('agents.json', agents);
-      console.log(`[startup] discovered ${orphans} orphaned agent home(s)`);
-    }
-  } catch (e) {
-    console.error(`[startup] orphan scan failed: ${e.message}`);
-  }
 }
 
 const groupsBeforeNormalization = JSON.stringify(groups);
@@ -1509,33 +1335,6 @@ function reserveNextMsgId() {
 
 function saveAgents(immediate = false) { return saveJson('agents.json', agents, { immediate }); }
 
-function writeThruAgentHome(agentName) {
-  const agent = agents[agentName];
-  if (!agent || !agent.homeDir) return;
-  const serverId = normalizeServer(agent.server);
-  if (!isLocalAgentServer(serverId, LOCAL_SERVER_ID)) return;
-  const agentJsonPath = path.join(agent.homeDir, 'agent.json');
-  try {
-    if (!existsSync(agent.homeDir)) return;
-    let disk = {};
-    try { disk = JSON.parse(readFileSync(agentJsonPath, 'utf-8')); } catch { /* new file */ }
-    let changed = false;
-    for (const field of ['runtimeProfile', 'identity', 'role']) {
-      const next = agent[field] ?? null;
-      const prev = disk[field] ?? null;
-      if (JSON.stringify(next) !== JSON.stringify(prev)) {
-        disk[field] = next;
-        changed = true;
-      }
-    }
-    if (changed) {
-      writeFileSync(agentJsonPath, `${JSON.stringify(disk, null, 2)}\n`, 'utf-8');
-    }
-  } catch (e) {
-    console.error(`writeThruAgentHome(${agentName}): ${e.message}`);
-  }
-}
-
 function saveGroups() { return saveJson('groups.json', groups); }
 
 function invalidateUnreadMessageIndex() {
@@ -1683,15 +1482,8 @@ function ensureAgentRecord(name, defaults = {}) {
     manualDown,
     discoveredAt: now,
     registeredAt: Number(defaults.registeredAt) > 0 ? Number(defaults.registeredAt) : now,
-    agentModelVersion: normalizeAgentModelVersion(defaults.agentModelVersion) || null,
-    layoutVersion: normalizeLayoutVersion(defaults.layoutVersion) || null,
-    agentId: normalizeAgentId(defaults.agentId) || null,
-    homeDir: normalizeWorkspacePath(defaults.homeDir) || null,
     workdir: normalizeWorkspacePath(defaults.workdir) || null,
-    stateDir: normalizeWorkspacePath(defaults.stateDir) || null,
-    managedProjects: normalizeManagedProjects(defaults.managedProjects),
     human: normalizeHumanMeta(defaults.human, { preserveLegacy: true }),
-    runtimeProfile: normalizeRuntimeProfile(defaults.runtimeProfile),
     kind,
   };
   agents[agentName] = agent;
@@ -4495,12 +4287,17 @@ function getAgentDeliveryState(name) {
   };
 }
 
+// Persisted by the retired per-agent home layout; left on disk, never served.
+const RETIRED_AGENT_HOME_FIELDS = ['agentModelVersion', 'layoutVersion', 'agentId', 'homeDir', 'stateDir', 'managedProjects', 'runtimeProfile'];
+
 function serializeAgent(agent) {
   const deliveryState = getAgentDeliveryState(agent.name);
   const runtime = ensureAgentRuntimeRecord(agent.name);
   const machine = getAgentMachine(agent.name);
+  const record = { ...agent };
+  for (const field of RETIRED_AGENT_HOME_FIELDS) delete record[field];
   return {
-    ...agent,
+    ...record,
     server: normalizeServer(agent.server),
     state: machine.state,
     healthy: machine.healthy,
@@ -4515,15 +4312,8 @@ function serializeAgent(agent) {
     blockedReason: runtime?.blockedReason || null,
     blockedTier: normalizeBlockedTier(runtime?.blockedTier, null),
     blockedSince: runtime?.blockedSince || null,
-    agentModelVersion: normalizeAgentModelVersion(agent.agentModelVersion) || null,
-    layoutVersion: normalizeLayoutVersion(agent.layoutVersion) || null,
-    agentId: normalizeAgentId(agent.agentId) || null,
-    homeDir: normalizeWorkspacePath(agent.homeDir) || null,
     workdir: normalizeWorkspacePath(agent.workdir) || null,
-    stateDir: normalizeWorkspacePath(agent.stateDir) || null,
-    managedProjects: normalizeManagedProjects(agent.managedProjects),
     human: normalizeHumanMeta(agent.human),
-    runtimeProfile: redactRuntimeProfileSecrets(normalizeRuntimeProfile(agent.runtimeProfile)),
     environment: VALID_ENVIRONMENTS.has(agent.environment) ? agent.environment : classifyEnvironment(agent.name),
     activeNow: normalizeRuntimeActiveNow(runtime?.activeNow),
     activeDurationSec: Number(runtime?.activeDurationSec) || 0,
@@ -5401,22 +5191,11 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
     type: agentType,
     identity,
     server,
-    agentModelVersion,
-    layoutVersion,
-    agentId,
-    homeDir,
     workdir,
-    stateDir,
-    presetId,
-    managedProjects,
     human,
-    runtimeProfile,
     environment,
   } = req.body;
   if (!name) return res.status(400).json({ error: 'name required' });
-  if (runtimeProfile !== undefined && runtimeProfile !== null && !normalizeRuntimeProfile(runtimeProfile)) {
-    return res.status(400).json({ error: 'invalid runtimeProfile payload' });
-  }
   refreshServerLiveness();
   const agentName = normalizeAgentName(name);
   if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
@@ -5428,31 +5207,12 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
   const resolvedTmux = tmux ?? existing.tmux ?? null;
   const resolvedOnline = resolvedTmux ? true : Boolean(existing.online);
   const persistenceSnapshot = snapshotAgentPersistenceState(agentName);
-  // Resolve preset into runtimeProfile if presetId is provided
-  let resolvedRuntimeProfile = runtimeProfile;
-  let presetFramework = null;
-  if (presetId && typeof presetId === 'string') {
-    const preset = frameworkPresets.find(p => p.id === presetId);
-    if (!preset) return res.status(400).json({ error: `unknown preset: ${presetId}` });
-    presetFramework = preset.framework || null;
-    resolvedRuntimeProfile = {
-      primary: {
-        framework: preset.framework || null,
-        provider: preset.provider || null,
-        model: preset.model || null,
-        reasoning: preset.reasoning || null,
-        ...(preset.extraArgs ? { extraArgs: preset.extraArgs } : {}),
-        ...(preset.apiBaseUrl ? { apiBaseUrl: preset.apiBaseUrl } : {}),
-        ...(preset.apiKey ? { apiKey: preset.apiKey } : {}),
-      },
-    };
-  }
   agents[agentName] = {
     name: agentName,
     role: role ?? existing.role ?? null,
     identity: identity ?? existing.identity ?? null,
     tmux: resolvedTmux,
-    type: presetFramework ?? agentType ?? existing.type ?? 'agent',
+    type: agentType ?? existing.type ?? 'agent',
     kind: 'agent',
     server: resolvedServer,
     online: resolvedOnline,
@@ -5461,23 +5221,8 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
     manualDown: resolvedOnline ? false : (existing.manualDown === true),
     registeredAt: existing.registeredAt || Date.now(),
     discoveredAt: existing.discoveredAt || existing.registeredAt || Date.now(),
-    agentModelVersion: normalizeAgentModelVersion(agentModelVersion)
-      || normalizeAgentModelVersion(existing.agentModelVersion)
-      || null,
-    layoutVersion: normalizeLayoutVersion(layoutVersion)
-      || normalizeLayoutVersion(existing.layoutVersion)
-      || null,
-    agentId: normalizeAgentId(agentId) || normalizeAgentId(existing.agentId) || null,
-    homeDir: normalizeWorkspacePath(homeDir) || normalizeWorkspacePath(existing.homeDir) || null,
     workdir: normalizeWorkspacePath(workdir) || normalizeWorkspacePath(existing.workdir) || null,
-    stateDir: normalizeWorkspacePath(stateDir) || normalizeWorkspacePath(existing.stateDir) || null,
-    managedProjects: Array.isArray(managedProjects)
-      ? normalizeManagedProjects(managedProjects)
-      : normalizeManagedProjects(existing.managedProjects),
     human: mergeHumanMeta(existing.human, human),
-    runtimeProfile: resolvedRuntimeProfile !== undefined
-      ? mergeRuntimeProfileApiKeys(normalizeRuntimeProfile(resolvedRuntimeProfile), normalizeRuntimeProfile(existing.runtimeProfile))
-      : normalizeRuntimeProfile(existing.runtimeProfile),
     environment: (VALID_ENVIRONMENTS.has(environment) ? environment : null)
       || existing.environment || classifyEnvironment(agentName),
   };
@@ -5494,7 +5239,6 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
   if (!saveAgentsOrRollback(agentName, persistenceSnapshot)) {
     return res.status(503).json({ error: 'agents persistence failed' });
   }
-  writeThruAgentHome(agentName);
   if (!existingOnline && resolvedOnline) {
     notifyAgentCatchup(agentName, 'agent-online-update').catch((e) => {
       console.error(`catchup notify failed for ${agentName}:`, e.message);
@@ -5518,20 +5262,10 @@ app.patch('/api/agents/:name', requireAgentToken(_tokenFromName), (req, res) => 
     online,
     offlineReason,
     manualDown,
-    agentModelVersion,
-    layoutVersion,
-    agentId,
-    homeDir,
     workdir,
-    stateDir,
-    managedProjects,
     human,
-    runtimeProfile,
     environment,
   } = req.body;
-  if (runtimeProfile !== undefined && runtimeProfile !== null && !normalizeRuntimeProfile(runtimeProfile)) {
-    return res.status(400).json({ error: 'invalid runtimeProfile payload' });
-  }
   const persistenceSnapshot = snapshotAgentPersistenceState(agentName);
   if (role !== undefined) agent.role = role;
   if (identity !== undefined) agent.identity = identity;
@@ -5562,32 +5296,11 @@ app.patch('/api/agents/:name', requireAgentToken(_tokenFromName), (req, res) => 
   if (manualDown !== undefined) {
     syncAgentMachine(agentName, { manualDown: manualDown === true });
   }
-  if (agentModelVersion !== undefined) {
-    agent.agentModelVersion = normalizeAgentModelVersion(agentModelVersion) || null;
-  }
-  if (layoutVersion !== undefined) {
-    agent.layoutVersion = normalizeLayoutVersion(layoutVersion) || null;
-  }
-  if (agentId !== undefined) {
-    agent.agentId = normalizeAgentId(agentId) || null;
-  }
-  if (homeDir !== undefined) {
-    agent.homeDir = normalizeWorkspacePath(homeDir) || null;
-  }
   if (workdir !== undefined) {
     agent.workdir = normalizeWorkspacePath(workdir) || null;
   }
-  if (stateDir !== undefined) {
-    agent.stateDir = normalizeWorkspacePath(stateDir) || null;
-  }
-  if (managedProjects !== undefined) {
-    agent.managedProjects = normalizeManagedProjects(managedProjects);
-  }
   if (human !== undefined) {
     agent.human = mergeHumanMeta(agent.human, human);
-  }
-  if (runtimeProfile !== undefined) {
-    agent.runtimeProfile = mergeRuntimeProfileApiKeys(normalizeRuntimeProfile(runtimeProfile), normalizeRuntimeProfile(agent.runtimeProfile));
   }
   if (environment !== undefined && VALID_ENVIRONMENTS.has(environment)) {
     agent.environment = environment;
@@ -5598,7 +5311,6 @@ app.patch('/api/agents/:name', requireAgentToken(_tokenFromName), (req, res) => 
   if (!saveAgentsOrRollback(agentName, persistenceSnapshot)) {
     return res.status(503).json({ error: 'agents persistence failed' });
   }
-  writeThruAgentHome(agentName);
   if (!wasOnline && agent.online === true) {
     notifyAgentCatchup(agentName, 'agent-online-patch').catch((e) => {
       console.error(`catchup notify failed for ${agentName}:`, e.message);
@@ -5671,16 +5383,6 @@ app.post('/api/agents/:name/undelete', requireBearer, (req, res) => {
   res.json({ ok: true, undeleted: true, name: agentName });
 });
 
-app.get('/api/agents/:name/launch-env', requireBearer, (req, res) => {
-  if (!isLocalRequest(req)) return res.status(403).json({ error: 'local-only endpoint' });
-  const agentName = normalizeAgentName(req.params.name);
-  if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
-  const agent = agents[agentName];
-  if (!isAgentRecord(agent)) return res.status(404).json({ error: 'agent not found' });
-  const rp = normalizeRuntimeProfile(agent.runtimeProfile);
-  res.json({ runtimeProfile: rp || null });
-});
-
 app.post('/api/agents/:name/start', requireBearer, (req, res) => {
   if (!isLocalRequest(req)) return res.status(403).json({ error: 'local-only endpoint' });
   const agentName = normalizeAgentName(req.params.name);
@@ -5694,16 +5396,10 @@ app.post('/api/agents/:name/start', requireBearer, (req, res) => {
     return res.status(400).json({ error: `agent has no valid framework (type='${agent.type || 'null'}'). Update agent type to claude or codex first.` });
   }
   const agentchatBin = path.join(REPO_ROOT, 'bin', 'agentchat');
-  const launchEnv = { ...process.env };
-  const rp = agent.runtimeProfile?.primary;
-  if (rp?.apiBaseUrl) launchEnv.ANTHROPIC_BASE_URL = rp.apiBaseUrl;
-  if (rp?.apiKey) launchEnv.ANTHROPIC_API_KEY = rp.apiKey;
-  if (rp?.model) launchEnv.AGENTCHAT_LAUNCH_MODEL = rp.model;
-  if (rp?.extraArgs) launchEnv.AGENTCHAT_LAUNCH_EXTRA_ARGS = rp.extraArgs;
   try {
-    const child = spawn(agentchatBin, ['up-v1', agentName, framework], {
+    const child = spawn(agentchatBin, ['up', agentName, framework], {
       cwd: REPO_ROOT,
-      env: launchEnv,
+      env: process.env,
       stdio: 'ignore',
       detached: true,
     });
@@ -5714,7 +5410,7 @@ app.post('/api/agents/:name/start', requireBearer, (req, res) => {
     transitionAgent(agentName, 'api_register_with_tmux');
     saveAgents();
     auditLog(req, { agent: agentName, summary: { action: 'start', framework, pid: child.pid } });
-    console.log(`[start] launched agentchat up-v1 ${agentName} ${framework} (pid=${child.pid})`);
+    console.log(`[start] launched agentchat up ${agentName} ${framework} (pid=${child.pid})`);
     res.json({ ok: true, name: agentName, framework, pid: child.pid });
   } catch (e) {
     console.error(`[start] failed to launch ${agentName}:`, e.message);
@@ -5831,7 +5527,6 @@ app.post('/api/agents/:name/heartbeat', requireAgentToken(_tokenFromName), (req,
     return res.status(503).json({ error: 'agent runtime persistence failed' });
   }
 
-  writeThruAgentHome(agentName);
   if (!wasOnline && !wasManualDown && agent.online === true) {
     notifyAgentCatchup(agentName, 'mcp-heartbeat-restored').catch((e) => {
       console.error(`catchup notify failed for ${agentName}:`, e.message);

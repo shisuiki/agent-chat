@@ -70,17 +70,9 @@ If your MCP schema has not refreshed yet, fallback is direct backend API:
 ### Agent lifecycle
 ```bash
 agentchat up <name> <path> [claude|codex] [--fresh] [--attach] [--model <model>] [--extra-args "..."]
-agentchat up-v1 <name> [claude|codex] [--project <path>] [--project-mode copy|symlink] [--fresh] [--attach]
 agentchat down <name> [--kill] [--timeout <sec>]
 agentchat ls
 agentchat send <target-pane> "<message>"
-```
-
-### V1 project management
-```bash
-agentchat project <agent> add <name> <source-path> [--mode copy|symlink]
-agentchat project <agent> remove <name>
-agentchat project <agent> list
 ```
 
 ### Admin

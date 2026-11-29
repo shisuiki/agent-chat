@@ -64,12 +64,6 @@ describe('runtime parity regressions', () => {
       expect(source).toContain('Error: --resume-id cannot be combined with --fresh.');
       expect(source).toContain('SESSION_ID="${EXPLICIT_RESUME_ID:-$SAVED_SESSION_ID}"');
     }
-
-    const upV1Source = readFileSync(path.resolve('bin/agent-up-v1'), 'utf-8');
-    expect(upV1Source).toContain('--fresh --resume-id <uuid>');
-    expect(upV1Source).toContain('EXPLICIT_RESUME_ID="$2"');
-    expect(upV1Source).toContain('PASS_ARGS+=("$1" "$2")');
-    expect(upV1Source).toContain('require_backend_name_absent_for_explicit_resume "$NAME"');
   });
 
   test('deployment helpers avoid machine-specific hardcoded home paths', () => {

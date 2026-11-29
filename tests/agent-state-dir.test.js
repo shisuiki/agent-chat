@@ -1,13 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'fs';
+import { mkdtempSync, rmSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, test } from 'vitest';
-import {
-  allAgentHomeRoots,
-  buildV1AgentPaths,
-  defaultAgentchatHomeDir,
-  readV1AgentManifest,
-} from '../lib/agent-home-v1.js';
+import { allAgentHomeRoots, defaultAgentchatHomeDir } from '../lib/agent-state-dir.js';
 
 const cleanupDirs = new Set();
 
@@ -22,7 +17,7 @@ afterEach(() => {
   cleanupDirs.clear();
 });
 
-describe('agent home v1 resolver', () => {
+describe('agent state dir roots', () => {
   test('uses absolute AGENTCHAT_HOMEDIR before runtime-derived homes', () => {
     const homeRoot = trackTempDir('agentchat-home-root-');
     const runtimeRoot = trackTempDir('agentchat-runtime-root-');
@@ -31,17 +26,6 @@ describe('agent home v1 resolver', () => {
       AGENTCHAT_HOMEDIR: homeRoot,
       AGENT_CHAT_RUNTIME_DIR: runtimeRoot,
     })).toBe(homeRoot);
-
-    expect(buildV1AgentPaths('Alpha Agent', {
-      AGENTCHAT_HOMEDIR: homeRoot,
-      AGENT_CHAT_RUNTIME_DIR: runtimeRoot,
-    })).toMatchObject({
-      homeRoot,
-      agentId: 'agent_alpha_agent',
-      homeDir: path.join(homeRoot, 'agents', 'agent_alpha_agent'),
-      stateDir: path.join(homeRoot, 'agents', 'agent_alpha_agent', 'state'),
-      workdir: path.join(homeRoot, 'agents', 'agent_alpha_agent', 'workdir'),
-    });
   });
 
   test('ignores relative home env values before falling back to runtime-derived homes', () => {
@@ -65,20 +49,5 @@ describe('agent home v1 resolver', () => {
       path.join(runtimeRoot, 'homes'),
       path.join(os.homedir(), '.agentchat'),
     ]);
-  });
-
-  test('rejects manifests with relative runtime paths', () => {
-    const manifestDir = trackTempDir('agentchat-manifest-');
-    const manifestPath = path.join(manifestDir, 'agent.json');
-    mkdirSync(path.join(manifestDir, 'state'), { recursive: true });
-    writeFileSync(manifestPath, JSON.stringify({
-      id: 'agent_alpha',
-      name: 'alpha',
-      homeDir: 'relative/home',
-      stateDir: path.join(manifestDir, 'state'),
-      workdir: path.join(manifestDir, 'workdir'),
-    }), 'utf-8');
-
-    expect(readV1AgentManifest(manifestPath)).toBeNull();
   });
 });

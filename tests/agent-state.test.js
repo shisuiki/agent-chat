@@ -349,12 +349,12 @@ describe('agentExpectsMcp', () => {
     expect(agentExpectsMcp({ type: 'codex' })).toBe(false);
   });
 
-  test('agent without agentModelVersion → false', () => {
-    expect(agentExpectsMcp({ type: 'agent', agentModelVersion: null })).toBe(false);
+  test('generic agent type → false', () => {
+    expect(agentExpectsMcp({ type: 'agent' })).toBe(false);
   });
 
-  test('agent with agentModelVersion → true', () => {
-    expect(agentExpectsMcp({ type: 'agent', agentModelVersion: '1.0' })).toBe(true);
+  test('claude type → true', () => {
+    expect(agentExpectsMcp({ type: 'claude' })).toBe(true);
   });
 
   test('human type → true', () => {

@@ -10,36 +10,33 @@ describe('AgentStateMachine backend integration', () => {
       agents: {
         localagent: {
           name: 'localagent',
-          type: 'agent',
+          type: 'claude',
           kind: 'agent',
           server: 'local',
           online: false,
           manualDown: false,
           offlineReason: 'inactive',
           tmux: null,
-          agentModelVersion: '1.0',
         },
         pausedagent: {
           name: 'pausedagent',
-          type: 'agent',
+          type: 'claude',
           kind: 'agent',
           server: 'local',
           online: false,
           manualDown: true,
           offlineReason: 'manual-offline',
           tmux: null,
-          agentModelVersion: '1.0',
         },
         degradedagent: {
           name: 'degradedagent',
-          type: 'agent',
+          type: 'claude',
           kind: 'agent',
           server: 'local',
           online: true,
           manualDown: false,
           offlineReason: null,
           tmux: 'degradedagent:0.0',
-          agentModelVersion: '1.0',
         },
       },
       agentRuntime: {
@@ -58,7 +55,7 @@ describe('AgentStateMachine backend integration', () => {
   test('local registration with tmux → state=starting (not online)', async () => {
     const res = await request(context.app)
       .post('/api/agents')
-      .send({ name: 'localagent', tmux: 'localagent:0.0', server: 'local', agentModelVersion: '1.0' })
+      .send({ name: 'localagent', tmux: 'localagent:0.0', server: 'local' })
       .expect(200);
     expect(res.body.ok).toBe(true);
     const agent = res.body.agent;

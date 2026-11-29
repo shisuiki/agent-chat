@@ -3,7 +3,7 @@
     {
       "name": "kernel libraries do not import backend, dashboard, or optional edge owners",
       "include": [
-        "lib/agent-home-v1.js",
+        "lib/agent-state-dir.js",
         "lib/agent-state.js",
         "lib/mcp-server-core.js",
         "lib/push-relay-core.js",
@@ -59,12 +59,7 @@
         { "method": "POST", "path": "/api/agents/:name/dm-send", "owner": "backend.proxy.messages" },
         { "method": "DELETE", "path": "/api/queue/agents/:name/notifications", "owner": "dashboard.queue" },
         { "method": "PATCH", "path": "/api/agents/:name", "owner": "backend.proxy.agents" },
-        { "method": "POST", "path": "/api/agents/create", "owner": "backend.proxy.agents" },
         { "method": "POST", "path": "/api/agents/:name/start", "owner": "backend.proxy.agents" },
-        { "method": "PATCH", "path": "/api/agents/:name/home-metadata", "owner": "backend.proxy.agents" },
-        { "method": "POST", "path": "/api/agents/:name/projects/import", "owner": "backend.proxy.agent-projects" },
-        { "method": "POST", "path": "/api/agents/:name/projects/remove", "owner": "backend.proxy.agent-projects" },
-        { "method": "POST", "path": "/api/agents/:name/workspace/migrate-entry-files", "owner": "backend.proxy.agent-projects" },
         { "method": "POST", "path": "/api/agents/:name/offline", "owner": "backend.proxy.agents" },
         { "method": "POST", "path": "/api/agents/:name/down", "owner": "dashboard.agent-control" },
         { "method": "DELETE", "path": "/api/agents/:name", "owner": "backend.proxy.agents" },
@@ -135,7 +130,6 @@
         { "method": "POST", "path": "/api/messages/:id/suppress", "owner": "messages.recipient-suppression", "auth": "agent-token" }
       ],
       "sensitiveRoutes": [
-        { "method": "GET", "path": "/api/agents/:name/launch-env", "owner": "operator.local-agent-launch-secret", "auth": "bearer-and-local" },
         { "method": "GET", "path": "/api/framework-presets", "owner": "operator.runtime-config", "auth": "bearer" },
         { "method": "GET", "path": "/api/alerts", "owner": "alerts.operator", "auth": "bearer" },
         { "method": "GET", "path": "/api/alerts/stats", "owner": "alerts.operator", "auth": "bearer" },

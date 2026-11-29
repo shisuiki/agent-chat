@@ -331,30 +331,11 @@ PY
 register_backend_agent() {
   local payload
   payload=$(NAME="$NAME" TYPE="$TYPE" TMUX="${NAME}:0.0" SERVER="$SERVER_ID" \
-    AGENT_MODEL_VERSION="${SAVED_AGENT_MODEL_VERSION:-}" \
-    AGENT_LAYOUT_VERSION="${SAVED_LAYOUT_VERSION:-}" \
-    AGENT_ID="${SAVED_AGENT_ID:-}" \
-    AGENT_HOME_DIR="${SAVED_HOME_DIR:-}" \
-    AGENT_WORKDIR="${SAVED_WORKDIR:-}" \
-    AGENT_STATE_DIR="${SAVED_STATE_DIR:-}" \
     python3 - <<'PY'
 import json
 import os
 
 server = os.environ.get("SERVER", "").strip() or None
-def parse_int(text):
-    try:
-        n = int(str(text or "").strip())
-        return n if n > 0 else None
-    except Exception:
-        return None
-
-def parse_abs(text):
-    value = str(text or "").strip()
-    if value and value.startswith("/"):
-        return value
-    return None
-
 payload = {
     "name": os.environ["NAME"],
     "type": os.environ["TYPE"],
@@ -362,28 +343,6 @@ payload = {
     "server": server,
     "manualDown": False,
 }
-agent_model_version = str(os.environ.get("AGENT_MODEL_VERSION", "")).strip()
-if agent_model_version:
-    payload["agentModelVersion"] = agent_model_version
-
-layout_version = parse_int(os.environ.get("AGENT_LAYOUT_VERSION", ""))
-if layout_version is not None:
-    payload["layoutVersion"] = layout_version
-
-agent_id = str(os.environ.get("AGENT_ID", "")).strip()
-if agent_id:
-    payload["agentId"] = agent_id
-
-home_dir = parse_abs(os.environ.get("AGENT_HOME_DIR", ""))
-workdir = parse_abs(os.environ.get("AGENT_WORKDIR", ""))
-state_dir = parse_abs(os.environ.get("AGENT_STATE_DIR", ""))
-if home_dir:
-    payload["homeDir"] = home_dir
-if workdir:
-    payload["workdir"] = workdir
-if state_dir:
-    payload["stateDir"] = state_dir
-
 print(json.dumps(payload))
 PY
 )
@@ -560,8 +519,7 @@ TMP_RUNTIME_DIR="$AGENT_DATA/tmp"
 # If resume-id already exists (e.g. recovered via agent-down), keep resume path.
 if [ -z "$EXPLICIT_RESUME_ID" ] && [ ! -f "$META_FILE" ] && [ "$FRESH" = false ] && [ ! -f "$RESUME_FILE" ]; then
   FRESH=true
-# v1 agent: up-v1 pre-creates meta.json + dangling resume-id symlink before first launch.
-# Detect this case: symlink exists but target is missing → treat as fresh.
+# Dangling resume-id symlink (pre-created, never captured) → treat as fresh.
 elif [ -z "$EXPLICIT_RESUME_ID" ] && [ "$FRESH" = false ] && [ ! -f "$RESUME_FILE" ] && [ -L "$RESUME_FILE" ]; then
   FRESH=true
 fi
@@ -571,58 +529,26 @@ SAVED_TYPE=""
 SAVED_MODEL=""
 SAVED_EXTRA_ARGS=""
 SAVED_SESSION_ID=""
-SAVED_AGENT_MODEL_VERSION=""
-SAVED_LAYOUT_VERSION=""
-SAVED_AGENT_ID=""
-SAVED_HOME_DIR=""
-SAVED_WORKDIR=""
 SAVED_STATE_DIR=""
-SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK=""
-SAVED_RUNTIME_PROFILE_PRIMARY_MODEL=""
-SAVED_RUNTIME_PROFILE_PRIMARY_EXTRA_ARGS=""
-SAVED_RUNTIME_PROFILE_PRIMARY_JSON=""
 if [ -f "$META_FILE" ]; then
   SAVED_PATH=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('path',''))" 2>/dev/null || true)
   SAVED_TYPE=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('type',''))" 2>/dev/null || true)
   SAVED_MODEL=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('model',''))" 2>/dev/null || true)
   SAVED_EXTRA_ARGS=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('extraArgs',''))" 2>/dev/null || true)
   SAVED_SESSION_ID=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('sessionId',''))" 2>/dev/null || true)
-  SAVED_AGENT_MODEL_VERSION=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('agentModelVersion',''))" 2>/dev/null || true)
-  SAVED_LAYOUT_VERSION=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('layoutVersion',''))" 2>/dev/null || true)
-  SAVED_AGENT_ID=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('agentId',''))" 2>/dev/null || true)
-  SAVED_HOME_DIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('homeDir',''))" 2>/dev/null || true)
-  SAVED_WORKDIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('workdir',''))" 2>/dev/null || true)
   SAVED_STATE_DIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('stateDir',''))" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('framework')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_MODEL=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('model')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_EXTRA_ARGS=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('extraArgs')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_API_BASE_URL=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('apiBaseUrl')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('apiKey')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_JSON=$(python3 -c "import json; d=json.load(open('$META_FILE')); v=((d.get('runtimeProfile') or {}).get('primary')); print(json.dumps(v, separators=(',',':')) if isinstance(v, dict) else '')" 2>/dev/null || true)
 fi
 
 # Apply defaults from meta
 [ -z "$AGENT_PATH" ] && AGENT_PATH="$SAVED_PATH"
 [ -z "$TYPE" ] && TYPE="${SAVED_TYPE:-claude}"
 [ -z "$TYPE" ] && TYPE="claude"
-[ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK:-}" ] && [[ "$SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK" == "claude" || "$SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK" == "codex" ]] && TYPE="$SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK"
-[ -z "$MODEL" ] && MODEL="${AGENTCHAT_LAUNCH_MODEL:-${SAVED_RUNTIME_PROFILE_PRIMARY_MODEL:-$SAVED_MODEL}}"
-[ -z "$EXTRA_ARGS" ] && EXTRA_ARGS="${AGENTCHAT_LAUNCH_EXTRA_ARGS:-${SAVED_RUNTIME_PROFILE_PRIMARY_EXTRA_ARGS:-$SAVED_EXTRA_ARGS}}"
+[ -z "$MODEL" ] && MODEL="${AGENTCHAT_LAUNCH_MODEL:-$SAVED_MODEL}"
+[ -z "$EXTRA_ARGS" ] && EXTRA_ARGS="${AGENTCHAT_LAUNCH_EXTRA_ARGS:-$SAVED_EXTRA_ARGS}"
 # Strip context-length suffix (e.g. [1m], [200k]) — agentchat metadata, not API model name
 MODEL="${MODEL%%\[*\]}"
 
 # ── Auto-resolve path when meta is missing ──────────────────────────
-# Try additional sources: v1 agent home manifest, then backend API.
-if [ -z "$AGENT_PATH" ]; then
-  _v1_home="${AGENTCHAT_HOMEDIR:-$HOME/.agentchat}/agents/agent_${NAME}"
-  if [ -f "$_v1_home/agent.json" ]; then
-    AGENT_PATH=$(_V1_MANIFEST="$_v1_home/agent.json" python3 -c "
-import json, os
-d = json.load(open(os.environ['_V1_MANIFEST']))
-print(d.get('workdir') or '')
-" 2>/dev/null || true)
-  fi
-fi
 if [ -z "$AGENT_PATH" ]; then
   _enc_name=$(url_encode "$NAME")
   _api_detail=$(api_curl "$BACKEND_URL/api/agents/$_enc_name" 2>/dev/null || true)
@@ -630,7 +556,7 @@ if [ -z "$AGENT_PATH" ]; then
     AGENT_PATH=$(printf '%s' "$_api_detail" | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
-print(d.get('workdir') or d.get('homeDir') or d.get('path') or '')
+print(d.get('workdir') or d.get('path') or '')
 " 2>/dev/null || true)
   fi
 fi
@@ -1676,11 +1602,6 @@ write_launch_env_from_env() {
   fi
 }
 
-IS_V1_AGENT=0
-if [[ "${SAVED_AGENT_MODEL_VERSION:-}" == 1* ]] && [ -n "${SAVED_HOME_DIR:-}" ] && [ -n "${SAVED_WORKDIR:-}" ] && [ -n "${SAVED_STATE_DIR:-}" ]; then
-  IS_V1_AGENT=1
-fi
-
 LAUNCH_ENV_FILE="$AGENT_DATA/launch-env.sh"
 : > "$LAUNCH_ENV_FILE"
 chmod 600 "$LAUNCH_ENV_FILE"
@@ -1697,43 +1618,10 @@ elif [ -n "$RUNTIME_DIR" ]; then
   write_launch_env "AGENT_CHAT_RUNTIME_DIR" "$RUNTIME_DIR"
 fi
 write_launch_env_from_env "AGENTCHAT_HOMEDIR"
-if [ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_API_BASE_URL:-}" ]; then
-  write_launch_env "ANTHROPIC_BASE_URL" "$SAVED_RUNTIME_PROFILE_PRIMARY_API_BASE_URL"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY:-}" ]; then
-  write_launch_env "ANTHROPIC_API_KEY" "$SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY"
-fi
-if [ "$IS_V1_AGENT" = "1" ]; then
-  write_launch_env "AGENTCHAT_AGENT_ID" "${SAVED_AGENT_ID:-}"
-  write_launch_env "AGENTCHAT_AGENT_STATE_DIR" "$SAVED_STATE_DIR"
-fi
 
 # ── Build init prompt for fresh starts ────────────────────────────────
 INIT_PROMPT="Your name is ${NAME}. You have an MCP tool server called '${MCP_SERVER_NAME}' for communicating with other agents and humans. Key tools: check_inbox() to read messages, send_message(to, summary, full) to DM, post(group, summary, full, mentions) for group messages, whoami() to see your identity and available agents/groups. Check your inbox now to see if there are any messages for you."
 CLAUDE_MODE_GUARD="Critical runtime rule: do not enter Plan mode or Select mode in this multi-agent tmux environment, because interactive mode switching cannot be completed. Stay in default mode and continue execution directly. Save this rule in memory and follow it for the whole session."
-
-# ── Pre-approve custom API key in Claude Code settings ───────────────
-if [ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY:-}" ]; then
-  _key_fingerprint="${SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY: -20}"
-  python3 -c "
-import json, os
-p = os.path.expanduser('~/.claude.json')
-try:
-    d = json.load(open(p))
-except:
-    d = {}
-r = d.setdefault('customApiKeyResponses', {'approved': [], 'rejected': []})
-if not isinstance(r.get('approved'), list):
-    r['approved'] = []
-fp = '${_key_fingerprint}'
-if fp not in r['approved']:
-    r['approved'].append(fp)
-    json.dump(d, open(p, 'w'), indent=2)
-    print(f'Pre-approved API key fingerprint: ...{fp[-8:]}')
-else:
-    print(f'API key fingerprint already approved: ...{fp[-8:]}')
-" 2>/dev/null || true
-fi
 
 # ── Wait for shell ready in tmux pane ─────────────────────────────────
 # On macOS, zsh startup can be slow (plugins, etc.).  If we send keys
@@ -1861,24 +1749,6 @@ elif [ "$TYPE" = "codex" ]; then
       done
     fi
     rm -f "$CODEX_BASELINE_FILE" >/dev/null 2>&1 || true
-  fi
-fi
-
-# Post-launch health check for custom API provider agents
-if [ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY:-}" ]; then
-  sleep 8
-  _pane_content=$(tmux capture-pane -t "$TMUX_PANE_TARGET" -p -S -20 2>/dev/null || true)
-  if echo "$_pane_content" | grep -q "Do you want to use this API key"; then
-    echo "WARNING: Stuck at API key prompt — sending auto-accept..."
-    tmux send-keys -t "$TMUX_PANE_TARGET" Up Enter
-    sleep 3
-    _pane_content=$(tmux capture-pane -t "$TMUX_PANE_TARGET" -p -S -10 2>/dev/null || true)
-  fi
-  if echo "$_pane_content" | grep -q "issue with the selected model"; then
-    echo "ERROR: Model validation failed — check model name and API provider compatibility"
-  fi
-  if echo "$_pane_content" | grep -qP "^❯ $"; then
-    echo "Agent started successfully (idle prompt visible)"
   fi
 fi
 

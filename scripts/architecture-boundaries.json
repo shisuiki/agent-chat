@@ -5,6 +5,8 @@
       "include": [
         "lib/agent-state-dir.js",
         "lib/agent-state.js",
+        "lib/codex-agent-host.js",
+        "lib/codex-app-server-client.js",
         "lib/mcp-server-core.js",
         "lib/push-relay-core.js",
         "lib/runtime-dir-guard.js"

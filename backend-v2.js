@@ -85,6 +85,10 @@ const USER_RUNTIME_DIR = Number.isFinite(USER_UID) ? `/run/user/${USER_UID}` : n
 const USER_DBUS_SESSION_BUS = USER_RUNTIME_DIR ? `unix:path=${USER_RUNTIME_DIR}/bus` : null;
 const CORS_ALLOWED_ORIGIN = (process.env.FRP_API_ORIGIN || 'https://agentchat.example.com').trim();
 const HEARTBEAT_TTL_MS = Number.parseInt(process.env.AGENT_HEARTBEAT_TTL_MS || '90000', 10);
+// Agents driven by a per-agent `codex app-server` host instead of a tmux pane. Their
+// presence comes from host heartbeats (POST /api/agents/:name/host-heartbeat), not tmux.
+const HOST_TRANSPORT = 'codex-app-server';
+const HOST_HEARTBEAT_TTL_MS = Number.parseInt(process.env.AGENT_HOST_HEARTBEAT_TTL_MS || String(HEARTBEAT_TTL_MS), 10);
 const SERVER_SWEEP_INTERVAL_MS = Number.parseInt(process.env.AGENT_SERVER_SWEEP_INTERVAL_MS || '15000', 10);
 const HUMAN_SUMMARY_LIMIT = Number.parseInt(process.env.HUMAN_SUMMARY_LIMIT || '50', 10);
 const RULE_PUSH_ACK_TIMEOUT_MS = Number.parseInt(process.env.AGENT_RULE_PUSH_ACK_TIMEOUT_MS || '90000', 10);
@@ -735,6 +739,19 @@ function inferRecordKind(record) {
   return (hasRegisteredAt || hasTmux || hasServer || hasRole || hasIdentity) ? 'agent' : 'human';
 }
 
+function usesHostTransport(agent) {
+  return agent?.transport === HOST_TRANSPORT;
+}
+
+// undefined = invalid; null = default tmux transport.
+function normalizeAgentTransport(value) {
+  if (value === null || value === undefined) return null;
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!text || text === 'tmux') return null;
+  if (text === HOST_TRANSPORT) return HOST_TRANSPORT;
+  return undefined;
+}
+
 function isAgentRecord(record) {
   return Boolean(record) && inferRecordKind(record) === 'agent';
 }
@@ -1115,9 +1132,15 @@ function syncAgentMachine(agentName, signals) {
     transitionAgent(agentName, 'heartbeat_missing');
     return;
   }
+  if (signals.runtimeDetached) {
+    transitionAgent(agentName, 'runtime_detached');
+    return;
+  }
 
   if (signals.heartbeatPresent) {
     transitionAgent(agentName, 'heartbeat_present');
+  } else if (signals.runtimeAttached) {
+    transitionAgent(agentName, 'runtime_attached');
   } else if (signals.tmuxPresent && m.state === 'offline') {
     transitionAgent(agentName, 'tmux_detected');
   }
@@ -2995,13 +3018,13 @@ function applyRuntimeObservation(agentName, payload = {}) {
     const wasManualDown = agent.manualDown === true;
 
     if (mcpNow === false && !wasManualDown) {
-      if (!agent.tmux || !String(agent.tmux).trim()) { agent.tmux = `${agentName}:0.0`; agentChanged = true; }
+      if (!usesHostTransport(agent) && (!agent.tmux || !String(agent.tmux).trim())) { agent.tmux = `${agentName}:0.0`; agentChanged = true; }
       // online/manualDown driven by machine below
       if (agent.offlineReason !== 'mcp-missing:auto') { agent.offlineReason = 'mcp-missing:auto'; agentChanged = true; }
       if (agent.lastSeen !== now) { agent.lastSeen = now; agentChanged = true; }
     } else if (mcpNow === true) {
       const recoverable = agent.offlineReason === 'mcp-missing:auto' || !wasOnline;
-      if (!agent.tmux || !String(agent.tmux).trim()) { agent.tmux = `${agentName}:0.0`; agentChanged = true; }
+      if (!usesHostTransport(agent) && (!agent.tmux || !String(agent.tmux).trim())) { agent.tmux = `${agentName}:0.0`; agentChanged = true; }
       // online/manualDown driven by machine below
       if (agent.offlineReason === 'mcp-missing:auto') { agent.offlineReason = null; agentChanged = true; }
       if (agent.lastSeen !== now) { agent.lastSeen = now; agentChanged = true; }
@@ -3697,6 +3720,38 @@ function pruneEphemeralAgents(names = [], reason = 'ephemeral-prune') {
   // Intentionally silent: ephemeral audit agent pruning is routine housekeeping.
 }
 
+// Host-transport agents have no tmux pane: they stay online while their host heartbeats
+// (attach happens on each heartbeat) and are detached here once the heartbeat goes stale.
+function refreshHostTransportLiveness(now = Date.now()) {
+  let agentsChanged = false;
+  let runtimeChanged = false;
+  for (const agent of Object.values(agents)) {
+    if (!isAgentRecord(agent) || !usesHostTransport(agent)) continue;
+    if (agent.manualDown === true || agent.online !== true) continue;
+    const runtime = ensureAgentRuntimeRecord(agent.name);
+    const heartbeatAt = Number(runtime?.hostHeartbeatAt) || 0;
+    if (heartbeatAt > 0 && now - heartbeatAt <= HOST_HEARTBEAT_TTL_MS) continue;
+    syncAgentMachine(agent.name, { runtimeDetached: true });
+    if (agent.online === true) continue;
+    agentsChanged = true;
+    agent.offlineReason = 'host-missing:auto';
+    agent.lastSeen = now;
+    if (runtime && setRuntimeActivityFields(runtime, {
+      activeNow: false,
+      activeDurationSec: 0,
+      idleDurationSec: 0,
+    })) {
+      runtime.updatedAt = now;
+      runtimeChanged = true;
+    }
+    maybeEmitUnexpectedOfflineAlert(agent.name, 'host-missing:auto', {
+      server: normalizeServer(agent.server) || 'local',
+      detail: `app-server host heartbeat older than ${HOST_HEARTBEAT_TTL_MS}ms`,
+    });
+  }
+  return { agentsChanged, runtimeChanged };
+}
+
 async function sweepLocalActivityDurations() {
   const nowSec = Math.floor(Date.now() / 1000);
   const nowMs = Date.now();
@@ -3711,6 +3766,7 @@ async function sweepLocalActivityDurations() {
 
   for (const agent of Object.values(agents)) {
     if (!isAgentRecord(agent)) continue;
+    if (usesHostTransport(agent)) continue; // no pane to inspect; see refreshHostTransportLiveness()
     const serverId = normalizeServer(agent.server);
     if (!isLocalAgentServer(serverId, LOCAL_SERVER_ID)) continue;
     localRuntimeAgents.add(agent.name);
@@ -3948,6 +4004,10 @@ async function sweepLocalActivityDurations() {
       agentsChanged = true;
     }
   }
+
+  const hostLiveness = refreshHostTransportLiveness(nowMs);
+  if (hostLiveness.runtimeChanged) runtimeChanged = true;
+  if (hostLiveness.agentsChanged) agentsChanged = true;
 
   if (runtimeChanged) saveAgentRuntime();
   if (agentsChanged) saveAgents();
@@ -4414,6 +4474,7 @@ function applyServerHeartbeat(serverId, payload = {}, sourceIp = null) {
     if (!ensured) continue;
     const agent = ensured.agent;
     if (ensured.created) agentsChanged = true;
+    if (usesHostTransport(agent)) continue; // liveness comes from its host heartbeat
     if (!isAgentRecord(agent)) {
       agent.kind = 'agent';
       if (!Number(agent.registeredAt)) agent.registeredAt = now;
@@ -4455,6 +4516,7 @@ function applyServerHeartbeat(serverId, payload = {}, sourceIp = null) {
   for (const agent of Object.values(agents)) {
     if (normalizeServer(agent.server) !== serverId) continue;
     if (liveSet.has(agent.name)) continue;
+    if (usesHostTransport(agent)) continue; // not a tmux session; see refreshHostTransportLiveness()
     const wasOnline = agent.online === true;
     const wasManualDown = agent.manualDown === true;
     const reason = `heartbeat-missing:${serverId}`;
@@ -4723,6 +4785,18 @@ async function notifyAgentCatchup(agentName, reason = 'online') {
 
 async function pushNotify(agentName, msg) {
   const agent = agents[agentName];
+  if (usesHostTransport(agent)) {
+    // The dashboard queue types into tmux panes; app-server hosts are fed by push-relay.
+    appendDeliveryEvent({
+      type: 'push.not_queued',
+      source: 'backend',
+      messageId: msg?.id,
+      messageIds: msg?.id ? [msg.id] : [],
+      agent: agentName,
+      reason: 'host-transport-relay-expected',
+    });
+    return pushNotifyStatus({ terminal: true, reason: 'host-transport-relay-expected' });
+  }
   if (!agent?.tmux) {
     logPushNotifySkip(agentName, 'missing-tmux-target');
     appendDeliveryEvent({
@@ -5198,19 +5272,32 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
     workdir,
     human,
     environment,
+    transport,
+    hostPid,
   } = req.body;
   if (!name) return res.status(400).json({ error: 'name required' });
   refreshServerLiveness();
   const agentName = normalizeAgentName(name);
   if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
   if (deletedAgentTombstones[agentName]) return res.status(410).json({ error: 'agent permanently deleted', tombstone: deletedAgentTombstones[agentName] });
+  const requestedTransport = normalizeAgentTransport(transport);
+  if (requestedTransport === undefined) return res.status(400).json({ error: 'invalid transport' });
   const existing = agents[agentName] || {};
   const existingOnline = Boolean(existing.online);
   const normalizedServer = normalizeServer(server);
   const resolvedServer = normalizedServer ?? (isLocalRequest(req) ? 'local' : normalizeServer(existing.server));
-  const resolvedTmux = tmux ?? existing.tmux ?? null;
-  const resolvedOnline = resolvedTmux ? true : Boolean(existing.online);
+  // Registering a tmux target means tmux transport; an explicit transport wins; otherwise keep the old one.
+  const resolvedTransport = transport !== undefined
+    ? requestedTransport
+    : (tmux ? null : (normalizeAgentTransport(existing.transport) || null));
+  const hostTransport = resolvedTransport === HOST_TRANSPORT;
+  const resolvedTmux = hostTransport ? null : (tmux ?? existing.tmux ?? null);
+  const resolvedOnline = hostTransport ? true : (resolvedTmux ? true : Boolean(existing.online));
+  const resolvedHostPid = Number.isSafeInteger(Number(hostPid)) && Number(hostPid) > 0
+    ? Number(hostPid)
+    : (hostTransport ? (existing.hostPid ?? null) : null);
   const persistenceSnapshot = snapshotAgentPersistenceState(agentName);
+  const runtimeSnapshot = snapshotAgentRuntimeState(agentName);
   agents[agentName] = {
     name: agentName,
     role: role ?? existing.role ?? null,
@@ -5229,7 +5316,16 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
     human: mergeHumanMeta(existing.human, human),
     environment: (VALID_ENVIRONMENTS.has(environment) ? environment : null)
       || existing.environment || classifyEnvironment(agentName),
+    ...(hostTransport ? { transport: HOST_TRANSPORT, hostPid: resolvedHostPid } : {}),
   };
+  if (hostTransport) {
+    // Registration is the host's first liveness proof; heartbeats keep it fresh.
+    const runtime = ensureAgentRuntimeRecord(agentName);
+    if (runtime) {
+      runtime.hostHeartbeatAt = Date.now();
+      setRuntimeObservation(runtime, { observerSource: 'host-heartbeat', observerServer: resolvedServer, observedAt: runtime.hostHeartbeatAt });
+    }
+  }
   if (resolvedOnline) {
     const isLocal = isLocalAgentServer(resolvedServer, LOCAL_SERVER_ID);
     if (isLocal && resolvedTmux) {
@@ -5241,14 +5337,21 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
     }
   }
   if (!saveAgentsOrRollback(agentName, persistenceSnapshot)) {
+    restoreAgentRuntimeState(agentName, runtimeSnapshot);
     return res.status(503).json({ error: 'agents persistence failed' });
+  }
+  if (hostTransport && !saveAgentRuntime(true)) {
+    restoreAgentPersistenceState(agentName, persistenceSnapshot);
+    restoreAgentRuntimeState(agentName, runtimeSnapshot);
+    saveAgents(true);
+    return res.status(503).json({ error: 'agent runtime persistence failed' });
   }
   if (!existingOnline && resolvedOnline) {
     notifyAgentCatchup(agentName, 'agent-online-update').catch((e) => {
       console.error(`catchup notify failed for ${agentName}:`, e.message);
     });
   }
-  auditLog(req, { agent: agentName, summary: { type: agentType, server: resolvedServer, online: resolvedOnline } });
+  auditLog(req, { agent: agentName, summary: { type: agentType, server: resolvedServer, online: resolvedOnline, ...(hostTransport ? { transport: HOST_TRANSPORT } : {}) } });
   res.json({ ok: true, agent: serializeAgent(agents[agentName]) });
 });
 
@@ -5408,10 +5511,12 @@ app.post('/api/agents/:name/start', requireBearer, (req, res) => {
       detached: true,
     });
     child.unref();
-    agent.tmux = `${agentName}:0.0`;
     agent.lastSeen = Date.now();
     agent.offlineReason = null;
-    transitionAgent(agentName, 'api_register_with_tmux');
+    if (!usesHostTransport(agent)) {
+      agent.tmux = `${agentName}:0.0`;
+      transitionAgent(agentName, 'api_register_with_tmux');
+    }
     saveAgents();
     auditLog(req, { agent: agentName, summary: { action: 'start', framework, pid: child.pid } });
     console.log(`[start] launched agentchat up ${agentName} ${framework} (pid=${child.pid})`);
@@ -5491,7 +5596,7 @@ app.post('/api/agents/:name/heartbeat', requireAgentToken(_tokenFromName), (req,
   const wasOnline = agent.online === true;
   const wasManualDown = agent.manualDown === true;
   if (server && normalizeServer(agent.server) !== server) agent.server = server;
-  if (!wasManualDown && (!agent.tmux || !String(agent.tmux).trim())) agent.tmux = tmux;
+  if (!wasManualDown && !usesHostTransport(agent) && (!agent.tmux || !String(agent.tmux).trim())) agent.tmux = tmux;
   if (normalizedWorkspacePath && !normalizeWorkspacePath(agent.workdir)) agent.workdir = normalizedWorkspacePath;
   if (!wasManualDown && (agent.offlineReason === 'mcp-missing:auto' || agent.offlineReason === 'inactive')) {
     agent.offlineReason = null;
@@ -5499,7 +5604,7 @@ app.post('/api/agents/:name/heartbeat', requireAgentToken(_tokenFromName), (req,
   agent.lastSeen = now;
   syncAgentMachine(agentName, {
     heartbeatPresent: true,
-    tmuxPresent: !wasManualDown,
+    tmuxPresent: !wasManualDown && !usesHostTransport(agent),
     mcpPresent: true,
   });
 
@@ -5560,6 +5665,76 @@ app.post('/api/agents/:name/heartbeat', requireAgentToken(_tokenFromName), (req,
       observation: serializeRuntimeObservation(runtime),
     },
   });
+});
+
+// Liveness + turn state from a per-agent app-server host (scripts/agent-host.js).
+// Replaces tmux presence and pane-derived activity for agents with transport 'codex-app-server'.
+app.post('/api/agents/:name/host-heartbeat', requireAgentToken(_tokenFromName), (req, res) => {
+  const agentName = normalizeAgentName(req.params.name);
+  if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
+  const transport = normalizeAgentTransport(req.body?.transport);
+  if (transport !== HOST_TRANSPORT) return res.status(400).json({ error: `transport must be ${HOST_TRANSPORT}` });
+  const agent = agents[agentName];
+  if (!isAgentRecord(agent)) return res.status(404).json({ error: 'agent not registered' });
+  if (!usesHostTransport(agent)) {
+    return res.status(409).json({ error: 'transport mismatch', transport: agent.transport || 'tmux' });
+  }
+
+  const now = Date.now();
+  const server = normalizeServer(req.body?.server)
+    || normalizeServer(agent.server)
+    || (isLocalRequest(req) ? 'local' : null);
+  const hostPid = Number(req.body?.pid);
+  const state = ['idle', 'running', 'starting'].includes(req.body?.state) ? req.body.state : null;
+  const sinceRaw = Number(req.body?.since);
+  const since = Number.isFinite(sinceRaw) && sinceRaw > 0 && sinceRaw <= now ? sinceRaw : now;
+  const sinceSec = Math.max(0, Math.floor((now - since) / 1000));
+
+  const agentSnapshot = snapshotAgentPersistenceState(agentName);
+  const runtimeSnapshot = snapshotAgentRuntimeState(agentName);
+  const wasOnline = agent.online === true;
+  if (server && normalizeServer(agent.server) !== server) agent.server = server;
+  if (Number.isSafeInteger(hostPid) && hostPid > 0) agent.hostPid = hostPid;
+  if (agent.manualDown !== true) {
+    agent.lastSeen = now;
+    if (agent.offlineReason !== null) agent.offlineReason = null;
+    syncAgentMachine(agentName, { runtimeAttached: true });
+  }
+
+  const runtime = ensureAgentRuntimeRecord(agentName);
+  if (!runtime) {
+    restoreAgentPersistenceState(agentName, agentSnapshot);
+    return res.status(500).json({ error: 'runtime update failed' });
+  }
+  runtime.hostHeartbeatAt = now;
+  setRuntimeActivityFields(runtime, {
+    activeNow: state === 'running' ? true : (state === 'idle' ? false : null),
+    activeDurationSec: state === 'running' ? sinceSec : 0,
+    idleDurationSec: state === 'idle' ? sinceSec : 0,
+  });
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'workspacePath')) {
+    setRuntimeWorkspacePath(runtime, { workspacePath: req.body.workspacePath });
+  }
+  setRuntimeObservation(runtime, { observerSource: 'host-heartbeat', observerServer: server, observedAt: now });
+  runtime.lastSeen = now;
+  runtime.updatedAt = now;
+
+  if (!saveAgentsOrRollback(agentName, agentSnapshot)) {
+    restoreAgentRuntimeState(agentName, runtimeSnapshot);
+    return res.status(503).json({ error: 'agents persistence failed' });
+  }
+  if (!saveAgentRuntime(true)) {
+    restoreAgentPersistenceState(agentName, agentSnapshot);
+    restoreAgentRuntimeState(agentName, runtimeSnapshot);
+    saveAgents(true);
+    return res.status(503).json({ error: 'agent runtime persistence failed' });
+  }
+  if (!wasOnline && agent.online === true) {
+    notifyAgentCatchup(agentName, 'host-heartbeat-restored').catch((e) => {
+      console.error(`catchup notify failed for ${agentName}:`, e.message);
+    });
+  }
+  res.json({ ok: true, agent: serializeAgent(agent) });
 });
 
 app.post('/api/agents/:name/runtime', requireAgentToken(_tokenFromName), (req, res) => {

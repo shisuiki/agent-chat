@@ -361,3 +361,30 @@ describe('agentExpectsMcp', () => {
     expect(agentExpectsMcp({ type: 'human' })).toBe(true);
   });
 });
+
+describe('runtime host transitions (non-tmux transport)', () => {
+  test('runtime_attached brings offline/starting agents online; runtime_detached takes them offline', () => {
+    const m = new AgentStateMachine('offline');
+    expect(m.transition('runtime_attached')).toBe('online');
+    expect(m.transition('runtime_attached')).toBe('online');
+    expect(m.transition('runtime_detached')).toBe('offline');
+    m.destroy();
+    const starting = new AgentStateMachine('starting');
+    expect(starting.transition('runtime_attached')).toBe('online');
+    starting.destroy();
+  });
+
+  test('runtime_attached never resurrects a manually downed agent', () => {
+    const m = new AgentStateMachine('manual_down');
+    expect(m.transition('runtime_attached')).toBe('manual_down');
+    expect(m.transition('runtime_detached')).toBe('manual_down');
+    m.destroy();
+  });
+
+  test('degraded agents only leave via MCP confirmation or detach', () => {
+    const m = new AgentStateMachine('degraded');
+    expect(m.transition('runtime_attached')).toBe('degraded');
+    expect(m.transition('runtime_detached')).toBe('offline');
+    m.destroy();
+  });
+});

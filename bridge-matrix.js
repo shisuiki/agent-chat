@@ -1478,6 +1478,7 @@ export class MatrixBridge {
     this.recentlyCreatedRooms = new Set(); // rooms we just created (suppress echo)
     this.recentMatrixEvents = new Map(); // event_id -> { ts, msgId }
     this.blockedAlertRooms = new Map(); // agent -> Set(roomId)
+    this._dmKeyLocks = new Map(); // canonical DM key -> tail of the per-key promise chain
     this.startupTs = Date.now();
     this.commands = null;
     // Warning storm protection — delegated to NotificationRouter
@@ -1515,6 +1516,30 @@ export class MatrixBridge {
 
   callBackendApi(method, routePath, body, contextLabel = '') {
     return backendApi(method, routePath, body, contextLabel);
+  }
+
+  /**
+   * Serialize everything that can look up-then-create a DM room for one key
+   * (agent→human message path, dm_ensure, !dm, blocked alerts, inbound DM
+   * adoption, agent↔agent mirroring, bot greeting DMs). SSE handlers run
+   * fire-and-forget, so without this two concurrent events for the same pair
+   * each created a room. Callers queue in order; `fn` runs alone per key.
+   * Not re-entrant: never call it again for the same key from inside `fn`.
+   */
+  async _withDmKeyLock(key, fn) {
+    const lockKey = String(key || '').toLowerCase();
+    const previous = this._dmKeyLocks.get(lockKey) || Promise.resolve();
+    let release;
+    const current = new Promise(resolve => { release = resolve; });
+    const tail = previous.then(() => current);
+    this._dmKeyLocks.set(lockKey, tail);
+    try {
+      await previous;
+      return await fn();
+    } finally {
+      release();
+      if (this._dmKeyLocks.get(lockKey) === tail) this._dmKeyLocks.delete(lockKey);
+    }
   }
 
   async fetchKnownAgentNames() {
@@ -1966,7 +1991,11 @@ export class MatrixBridge {
     if (!state.botDmRooms) state.botDmRooms = {};
     const dmKey = humanDmKey(humanName);
     if (state.botDmRooms[dmKey]) return state.botDmRooms[dmKey];
+    return this._withDmKeyLock(`botdm:${dmKey}`, () => this._ensureBotDmRoomLocked(humanName, matrixUserId, dmKey));
+  }
 
+  async _ensureBotDmRoomLocked(humanName, matrixUserId, dmKey) {
+    if (state.botDmRooms[dmKey]) return state.botDmRooms[dmKey];
     try {
       const res = await fetch(`${HOMESERVER}/_matrix/client/v3/createRoom`, {
         method: 'POST',
@@ -2761,18 +2790,11 @@ export class MatrixBridge {
   }
 
   async onDmEnsure(agentName, humanName, humanId) {
-    // Use humanId (full MXID) when available for federated identity
+    // Use humanId (full MXID) when available for federated identity. Concurrent
+    // requests for the same pair are serialized by the shared per-key DM lock
+    // inside ensureHumanDmRoom (same lock as the message path).
     const effectiveHuman = humanId || humanName;
-    // Dedup lock: prevent concurrent DM creation for the same agent+human pair
-    const lockKey = `dm:${agentName}:${humanDmKey(effectiveHuman)}`;
-    if (!this._dmEnsureLocks) this._dmEnsureLocks = new Map();
-    if (this._dmEnsureLocks.has(lockKey)) {
-      console.log(`SSE: dm_ensure skipped (already in progress): ${lockKey}`);
-      return this._dmEnsureLocks.get(lockKey);
-    }
-    const promise = this._doOnDmEnsure(agentName, effectiveHuman);
-    this._dmEnsureLocks.set(lockKey, promise);
-    try { await promise; } finally { this._dmEnsureLocks.delete(lockKey); }
+    return this._doOnDmEnsure(agentName, effectiveHuman);
   }
 
   async _doOnDmEnsure(agentName, humanName) {
@@ -2812,11 +2834,15 @@ export class MatrixBridge {
         roomId = roomForGroup(target.group.trim()) || '';
       }
       if (!roomId && (humanId || human)) {
+        // Only an EXISTING room for this human: a blocked alert never creates a
+        // DM or sends an invite (web/CLI humans have no Matrix room at all).
         try {
-          const ensured = await this.ensureHumanDmRoom(agentName, humanId || human);
-          if (ensured?.roomId) roomId = ensured.roomId;
+          roomId = (await this.findExistingHumanDmRoom(agentName, humanId || human)) || '';
         } catch (e) {
-          console.warn(`Failed to ensure DM room for blocked alert (${agentName} -> ${human}): ${e.message}`);
+          console.warn(`Failed to look up DM room for blocked alert (${agentName} -> ${human || humanId}): ${e.message}`);
+        }
+        if (!roomId) {
+          console.log(`Blocked alert for ${agentName} -> ${human || humanId}: no existing Matrix room; not creating one`);
         }
       }
       if (!roomId || sentRooms.has(roomId)) continue;
@@ -3165,42 +3191,62 @@ export class MatrixBridge {
     }
   }
 
+  /**
+   * Explicit "give this human a DM with this agent" (`!dm`, dm_ensure). These
+   * are the only callers that (re)invite a human into an EXISTING DM room — a
+   * human who left or rejected a DM is re-invited here, never by the message
+   * path. A brand-new room already carries the invite from createRoom.
+   */
   async ensureHumanDmRoom(agentName, humanName) {
-    const roomId = await this.ensureDmRoom(agentName, humanName, { forceAgentName: agentName });
-    if (!roomId) {
-      return {
-        ok: false,
-        roomId: null,
-        humanStatus: 'missing_room',
-        invite: { ok: false, error: 'dm_room_unavailable' },
-      };
-    }
-    const invite = await this._inviteHumanToDm(roomId, humanName, { agentName });
-    if (invite.ok && invite.alreadyJoined) {
-      return { ok: true, roomId, humanStatus: 'joined', invite };
-    }
-    if (invite.ok && invite.invited) {
-      return { ok: true, roomId, humanStatus: 'invited', invite };
-    }
-    return { ok: false, roomId, humanStatus: 'invite_failed', invite };
+    const missing = {
+      ok: false,
+      roomId: null,
+      humanStatus: 'missing_room',
+      invite: { ok: false, error: 'dm_room_unavailable' },
+    };
+    const pair = this.resolveDmPair(agentName, humanName, { forceAgentName: agentName });
+    if (!pair || pair.kind !== 'human') return missing;
+    return this._withDmKeyLock(pair.key, async () => {
+      const { roomId, created } = await this._ensureDmRoomLocked(pair);
+      if (!roomId) return missing;
+      if (created) {
+        return {
+          ok: true,
+          roomId,
+          humanStatus: 'invited',
+          invite: { ok: true, alreadyJoined: false, invited: true, via: 'createRoom' },
+        };
+      }
+      const invite = await this._inviteHumanToDm(roomId, pair.humanName, { agentName: pair.agentName });
+      if (invite.ok && invite.alreadyJoined) {
+        return { ok: true, roomId, humanStatus: 'joined', invite };
+      }
+      if (invite.ok && invite.invited) {
+        return { ok: true, roomId, humanStatus: 'invited', invite };
+      }
+      return { ok: false, roomId, humanStatus: 'invite_failed', invite };
+    });
   }
 
-  async _ensureHumanInviteOrFail(roomId, humanName, agentName) {
-    const invite = await this._inviteHumanToDm(roomId, humanName, { agentName });
-    if (invite?.ok) return { ok: true, invite };
-    const reason = invite?.error || 'invite_failed';
-    console.error(`DM invite failed: room=${roomId}, agent=${agentName}, human=${humanName}, reason=${reason}`);
-    // Warning emitted by outer caller (_doOnDmEnsure / ensureHumanDmRoom) — no duplicate here
-    return { ok: false, invite: invite || { ok: false, error: reason } };
+  /**
+   * Existing DM room for agent↔human, or null. Never creates and never invites
+   * (used by blocked alerts).
+   */
+  async findExistingHumanDmRoom(agentName, humanName) {
+    const pair = this.resolveDmPair(agentName, humanName, { forceAgentName: agentName });
+    if (!pair || pair.kind !== 'human') return null;
+    return this._withDmKeyLock(pair.key, () => this._findExistingDmRoom(pair, { upgradeLegacy: false }));
   }
 
-  async ensureDmRoom(fromName, toName, options = {}) {
+  /**
+   * Work out who is the agent and who is the human for a DM and its canonical
+   * key: `dm:<agent>:<human>` for agent↔human, sorted `<a>:<b>` for agent↔agent.
+   */
+  resolveDmPair(fromName, toName, options = {}) {
     const resolvedFromName = this.resolveKnownAgentName(fromName) || this.normalizeName(fromName);
     const resolvedToName = this.resolveKnownAgentName(toName) || this.normalizeName(toName);
     if (!resolvedFromName || !resolvedToName) return null;
 
-    // Determine which is the agent (for human↔agent DMs, use agent-only key so
-    // multiple humans share the same DM room with an agent)
     let fromIsAgent = this.isKnownAgentName(resolvedFromName);
     let toIsAgent = this.isKnownAgentName(resolvedToName);
     const forceAgentName = options.forceAgentName || null;
@@ -3212,81 +3258,106 @@ export class MatrixBridge {
       toIsAgent = true;
     }
 
-    let key;
-    if (fromIsAgent && !toIsAgent) {
-      key = `dm:${resolvedFromName}:${humanDmKey(resolvedToName)}`; // human→agent: keyed by agent+human
-    } else if (!fromIsAgent && toIsAgent) {
-      key = `dm:${resolvedToName}:${humanDmKey(resolvedFromName)}`; // agent→human: keyed by agent+human
-    } else {
-      key = [resolvedFromName, resolvedToName].sort().join(':'); // agent↔agent: pair key
+    // The agent side owns (creates) the room; for agent↔agent that is the sender.
+    const agentName = fromIsAgent ? resolvedFromName : resolvedToName;
+    const otherName = agentName === resolvedFromName ? resolvedToName : resolvedFromName;
+    const otherIsAgent = agentName === resolvedFromName ? toIsAgent : fromIsAgent;
+    if (fromIsAgent !== toIsAgent) {
+      return {
+        kind: 'human',
+        key: `dm:${agentName}:${humanDmKey(otherName)}`,
+        agentName,
+        humanName: otherName,
+        otherName,
+        otherIsAgent: false,
+        resolvedFromName,
+        resolvedToName,
+      };
     }
+    return {
+      kind: 'agents',
+      key: [resolvedFromName, resolvedToName].sort().join(':'),
+      agentName,
+      humanName: null,
+      otherName,
+      otherIsAgent,
+      resolvedFromName,
+      resolvedToName,
+    };
+  }
 
-    // Check in-memory cache
-    if (this.dmRooms.has(key)) {
-      const existingRoom = this.dmRooms.get(key);
-      // If human↔agent, invite the human into existing room (idempotent)
-      if (key.startsWith('dm:')) {
-        const humanName = fromIsAgent ? resolvedToName : resolvedFromName;
-        const agentName = key.split(':')[1];
-        const ensured = await this._ensureHumanInviteOrFail(existingRoom, humanName, agentName);
-        if (!ensured.ok) return null;
-      }
-      return existingRoom;
-    }
+  /** Existing room for a pair: memory cache, persisted key, then legacy key formats. */
+  async _findExistingDmRoom(pair, { upgradeLegacy = true } = {}) {
+    const { key } = pair;
+    if (this.dmRooms.has(key)) return this.dmRooms.get(key);
 
     // Load from persisted state (check multiple key formats for backwards compat)
-    const legacyKey = [resolvedFromName, resolvedToName].sort().join(':');
-    const altKey = `${resolvedFromName}:${resolvedToName}`;
-    const oldDmKey = key.startsWith('dm:') ? `dm:${key.split(':')[1]}` : null; // pre-5.8.4: dm:agentName
+    const legacyKey = [pair.resolvedFromName, pair.resolvedToName].sort().join(':');
+    const altKey = `${pair.resolvedFromName}:${pair.resolvedToName}`;
+    const oldDmKey = pair.kind === 'human' ? `dm:${pair.agentName}` : null; // pre-5.8.4: dm:agentName
     for (const k of [key, oldDmKey, legacyKey, altKey].filter(Boolean)) {
-      if (state.dmRooms?.[k]) {
-        // Guard: don't alias an agent↔agent room as a human DM room
-        if (key.startsWith('dm:') && !k.startsWith('dm:')) {
-          const parts = k.split(':');
-          if (parts.length === 2 && this.isKnownAgentName(parts[0]) && this.isKnownAgentName(parts[1])) {
-            continue; // skip — this is an agent↔agent SPY room, not for human DMs
-          }
+      if (!state.dmRooms?.[k]) continue;
+      // Guard: don't alias an agent↔agent room as a human DM room
+      if (pair.kind === 'human' && !k.startsWith('dm:')) {
+        const parts = k.split(':');
+        if (parts.length === 2 && this.isKnownAgentName(parts[0]) && this.isKnownAgentName(parts[1])) {
+          continue; // skip — this is an agent↔agent SPY room, not for human DMs
         }
-        const roomId = state.dmRooms[k];
-        this.dmRooms.set(key, roomId);
-        // Normalize: save under new key format too
-        if (k !== key) {
-          if (!state.dmRooms) state.dmRooms = {};
-          state.dmRooms[key] = roomId;
-          saveState();
-        }
-        if (key.startsWith('dm:')) {
-          const humanName = fromIsAgent ? resolvedToName : resolvedFromName;
-          const agentName = key.split(':')[1];
-          // Ensure room name/members are correct (handles legacy SPY rooms) — once per session
-          if (!this.upgradedDmRooms.has(roomId)) {
-            this.upgradedDmRooms.add(roomId);
-            await this._upgradeLegacyDmRoom(roomId, agentName, humanName);
-          }
-          const ensured = await this._ensureHumanInviteOrFail(roomId, humanName, agentName);
-          if (!ensured.ok) return null;
-        }
-        return roomId;
       }
+      const roomId = state.dmRooms[k];
+      this.dmRooms.set(key, roomId);
+      // Normalize: save under new key format too
+      if (k !== key) {
+        state.dmRooms[key] = roomId;
+        saveState();
+      }
+      // Ensure room name/members are correct (handles legacy SPY rooms) — once per session
+      if (pair.kind === 'human' && upgradeLegacy && !this.upgradedDmRooms.has(roomId)) {
+        this.upgradedDmRooms.add(roomId);
+        await this._upgradeLegacyDmRoom(roomId, pair.agentName, pair.humanName);
+      }
+      return roomId;
     }
+    return null;
+  }
 
-    // Create DM room
-    const agentName = fromIsAgent ? resolvedFromName : resolvedToName;
+  /** Must run inside _withDmKeyLock(pair.key). Returns { roomId, created }. */
+  async _ensureDmRoomLocked(pair, { allowCreate = true } = {}) {
+    const existing = await this._findExistingDmRoom(pair);
+    if (existing) return { roomId: existing, created: false };
+    if (!allowCreate) return { roomId: null, created: false };
+    const roomId = await this._createDmRoom(pair);
+    return { roomId, created: Boolean(roomId) };
+  }
+
+  /**
+   * Existing-or-new DM room for a pair. Reusing an existing room never sends
+   * an invite: a human who left or rejected the DM is not pulled back in.
+   */
+  async ensureDmRoom(fromName, toName, options = {}) {
+    const pair = this.resolveDmPair(fromName, toName, options);
+    if (!pair) return null;
+    const { roomId } = await this._withDmKeyLock(pair.key, () => this._ensureDmRoomLocked(pair, options));
+    return roomId;
+  }
+
+  /** Create the Matrix room for a pair. Must run inside _withDmKeyLock(pair.key). */
+  async _createDmRoom(pair) {
+    const { key, agentName, otherName, otherIsAgent } = pair;
     const fromToken = this.getAgentToken(agentName);
     if (!fromToken) return null;
 
     // Target user ID: agent gets ac_ prefix, human uses plain name
-    const otherName = agentName === resolvedFromName ? resolvedToName : resolvedFromName;
-    const otherIsAgent = agentName === resolvedFromName ? toIsAgent : fromIsAgent;
     const toUserId = otherIsAgent
       ? agentUserId(otherName)
       : humanUserId(otherName);
 
-    const invite = [toUserId, this.botUserId];
+    // The human (if any) is invited by createRoom itself; no follow-up invite.
+    const invite = [toUserId, this.botUserId].filter(Boolean);
     try {
-      const roomName = key.startsWith('dm:')
+      const roomName = pair.kind === 'human'
         ? `DM: ${agentName}`
-        : `SPY: ${resolvedFromName} ↔ ${resolvedToName}`;
+        : `SPY: ${pair.resolvedFromName} ↔ ${pair.resolvedToName}`;
       const res = await fetch(`${HOMESERVER}/_matrix/client/v3/createRoom`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${fromToken}`, 'Content-Type': 'application/json' },
@@ -3341,11 +3412,6 @@ export class MatrixBridge {
           }
         } else {
           await ensureRoomAvatar(data.room_id, `DM: ${agentName}`);
-        }
-        if (key.startsWith('dm:')) {
-          const humanName = fromIsAgent ? resolvedToName : resolvedFromName;
-          const ensured = await this._ensureHumanInviteOrFail(data.room_id, humanName, agentName);
-          if (!ensured.ok) return null;
         }
         return data.room_id;
       }

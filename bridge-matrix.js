@@ -3,7 +3,22 @@ import {
   SimpleFsStorageProvider,
 } from 'matrix-bot-sdk';
 import { createHash } from 'crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  fchmodSync,
+  fsyncSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'fs';
 import { execFile } from 'child_process';
 import os from 'os';
 import path from 'path';
@@ -257,17 +272,161 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 }
 
 // ── State persistence ─────────────────────────────────────────────────
+// bridge-state.json holds every agent token and every room/DM mapping. Losing
+// it silently (old behaviour: any parse error → empty state) made the bridge
+// recreate every DM room and re-greet every human. Now:
+//   - writes are atomic (temp file + fsync + rename), and the previous good
+//     file is kept as bridge-state.json.bak;
+//   - an unreadable primary falls back to the backup (the bad bytes are kept
+//     aside as bridge-state.json.corrupt-<ts>);
+//   - if neither can be read the bridge refuses to start instead of running
+//     with an empty state. Only "no file at all" starts fresh.
+const STATE_PATH = path.join(DATA_DIR, 'bridge-state.json');
+
+export class BridgeStateLoadError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'BridgeStateLoadError';
+  }
+}
+
+function emptyBridgeState() {
+  return { botToken: null, agentTokens: {}, roomGroupMap: {}, groupRoomMap: {} };
+}
+
+function readBridgeStateJson(filePath) {
+  const parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('state file is not a JSON object');
+  }
+  for (const field of ['agentTokens', 'roomGroupMap', 'groupRoomMap']) {
+    if (!parsed[field] || typeof parsed[field] !== 'object') parsed[field] = {};
+  }
+  return parsed;
+}
+
+/**
+ * Load bridge state from `statePath`, falling back to `<statePath>.bak`.
+ * Returns { state, source } where source is 'primary' | 'backup' | 'fresh'.
+ * Throws BridgeStateLoadError when a state file exists but neither it nor the
+ * backup can be read — the caller must not continue with an empty state.
+ */
+export function loadBridgeStateFile(statePath, { backupPath = `${statePath}.bak`, logger = console } = {}) {
+  let primaryError;
+  try {
+    return { state: readBridgeStateJson(statePath), source: 'primary' };
+  } catch (error) {
+    primaryError = error;
+  }
+  const primaryMissing = primaryError?.code === 'ENOENT';
+  try {
+    const recovered = readBridgeStateJson(backupPath);
+    if (!primaryMissing) {
+      const asideTo = `${statePath}.corrupt-${Date.now()}`;
+      try {
+        copyFileSync(statePath, asideTo);
+        logger.error(`[bridge-state] unreadable state preserved at ${asideTo}`);
+      } catch (copyError) {
+        logger.error(`[bridge-state] could not preserve unreadable ${statePath}: ${copyError.message}`);
+      }
+    }
+    logger.error(
+      `[bridge-state] ${statePath} ${primaryMissing ? 'is missing' : `is unreadable (${primaryError.message})`}; `
+      + `recovered from last-good backup ${backupPath}`
+    );
+    return { state: recovered, source: 'backup' };
+  } catch (backupError) {
+    const backupMissing = backupError?.code === 'ENOENT';
+    if (primaryMissing && backupMissing) return { state: emptyBridgeState(), source: 'fresh' };
+    throw new BridgeStateLoadError(
+      `[bridge-state] FATAL: cannot load ${statePath} (${primaryMissing ? 'missing' : primaryError.message}) and `
+      + `backup ${backupPath} is ${backupMissing ? 'missing' : `unreadable (${backupError.message})`}. `
+      + 'Refusing to start with an empty state (that would recreate every DM room). '
+      + 'Repair or restore one of these files, or move both aside to deliberately start fresh, then restart.'
+    );
+  }
+}
+
+function fsyncDirectory(dirPath) {
+  let fd = null;
+  try {
+    fd = openSync(dirPath, 'r');
+    fsyncSync(fd);
+  } catch {
+    // Not supported on every platform/filesystem; the rename is still atomic.
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+/**
+ * Atomically replace `statePath` with `data`: write a temp file, fsync it,
+ * then rename it over the primary. When `rotateBackup` is true the current
+ * primary (known good) becomes `<statePath>.bak` first.
+ */
+export function writeBridgeStateFile(statePath, data, { backupPath = `${statePath}.bak`, rotateBackup = true } = {}) {
+  const payload = JSON.stringify(data, null, 2);
+  const tmpPath = `${statePath}.tmp-${process.pid}`;
+  let mode = 0o600;
+  try { mode = statSync(statePath).mode & 0o777; } catch {}
+  let fd = null;
+  try {
+    fd = openSync(tmpPath, 'w', mode);
+    try { fchmodSync(fd, mode); } catch {}
+    writeFileSync(fd, payload);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    if (rotateBackup && existsSync(statePath)) {
+      const backupTmp = `${backupPath}.tmp-${process.pid}`;
+      try { unlinkSync(backupTmp); } catch {}
+      try {
+        linkSync(statePath, backupTmp);
+      } catch {
+        copyFileSync(statePath, backupTmp);
+      }
+      renameSync(backupTmp, backupPath);
+      try { unlinkSync(backupTmp); } catch {}
+    }
+    renameSync(tmpPath, statePath);
+    fsyncDirectory(path.dirname(statePath));
+  } catch (error) {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
+    try { unlinkSync(tmpPath); } catch {}
+    throw error;
+  }
+}
+
+// The on-disk primary is only rotated into the backup once it is known good:
+// it was loaded successfully, or this process wrote it. After a recovery from
+// backup the primary is the corrupt file and must not overwrite the backup.
+let statePrimaryIsGood = false;
+
 function loadState() {
   try {
-    return JSON.parse(readFileSync(path.join(DATA_DIR, 'bridge-state.json'), 'utf-8'));
-  } catch {
-    return { botToken: null, agentTokens: {}, roomGroupMap: {}, groupRoomMap: {} };
+    const { state: loaded, source } = loadBridgeStateFile(STATE_PATH);
+    statePrimaryIsGood = source === 'primary';
+    return { loaded, source };
+  } catch (error) {
+    console.error(error?.message || error);
+    process.exit(1);
   }
 }
 function saveState() {
-  writeFileSync(path.join(DATA_DIR, 'bridge-state.json'), JSON.stringify(state, null, 2));
+  try {
+    writeBridgeStateFile(STATE_PATH, state, { rotateBackup: statePrimaryIsGood });
+    statePrimaryIsGood = true;
+  } catch (error) {
+    console.error(`[bridge-state] FAILED to persist ${STATE_PATH}: ${error?.message || error}`);
+    throw error;
+  }
 }
-const state = loadState();
+const { loaded: state, source: initialStateSource } = loadState();
+if (initialStateSource === 'backup') saveState(); // restore the primary from the backup right away
 if (!state.agentAvatars) state.agentAvatars = {};
 if (!state.roomAvatars) state.roomAvatars = {};
 if (!state.agentAvatarMeta) state.agentAvatarMeta = {};

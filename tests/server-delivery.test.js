@@ -1250,27 +1250,23 @@ describe('server delivery path', () => {
 
     const taskCreate = await request(serverModule.app).post('/api/tasks').send({ title: 'ship it' });
     const taskList = await request(serverModule.app).get('/api/tasks?assignee=alpha&status=open&limit=25&offset=5');
-    const supervisorAgent = await request(serverModule.app).get('/api/supervisor/agents/alpha?limit=7');
     const alertTransition = await request(serverModule.app)
       .post('/api/alerts/alert_1/transition')
       .send({ status: 'resolved' });
 
     expect(taskCreate.status).toBe(200);
     expect(taskList.status).toBe(200);
-    expect(supervisorAgent.status).toBe(200);
     expect(alertTransition.status).toBe(200);
 
     const proxyRequests = seen
       .map((row) => ({ url: row.url.replace(/^https?:\/\/[^/]+/, ''), method: row.method }))
       .filter((row) => (
         row.url.startsWith('/api/tasks')
-        || row.url.startsWith('/api/supervisor')
         || row.url.startsWith('/api/alerts')
       ));
     expect(proxyRequests).toEqual([
       { url: '/api/tasks', method: 'POST' },
       { url: '/api/tasks?assignee=alpha&status=open&limit=25&offset=5', method: 'GET' },
-      { url: '/api/supervisor/agents/alpha?limit=7', method: 'GET' },
       { url: '/api/alerts/alert_1/transition', method: 'POST' },
     ]);
   });

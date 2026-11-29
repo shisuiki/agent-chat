@@ -92,18 +92,6 @@ describe('backend agents API', () => {
           blockedReason: 'interactive-confirm',
         },
       },
-      supervisorState: {
-        agents: {
-          alpha: {
-            lastStatus: 'active',
-            runtimeLaunch: {
-              sessionName: 'supervisor-alpha',
-              tmuxTarget: 'supervisor-alpha:0.0',
-            },
-          },
-        },
-        selectionCursor: 0,
-      },
     });
 
     const dataAgentDir = path.join(context.runtimeDir, 'data', 'agents', 'alpha', 'tmp');

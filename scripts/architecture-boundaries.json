@@ -14,7 +14,6 @@
         "server.js",
         "bridge-matrix.js",
         "lib/alert-store.js",
-        "lib/supervisor-",
         "lib/task-",
         "remote/"
       ]
@@ -89,7 +88,6 @@
         { "method": "POST", "path": "/api/task-graphs", "owner": "backend.proxy.task-graphs" },
         { "method": "DELETE", "path": "/api/task-graphs/:id", "owner": "backend.proxy.task-graphs" },
         { "method": "PATCH", "path": "/api/task-graphs/:id/nodes/:nodeId", "owner": "backend.proxy.task-graphs" },
-        { "method": "POST", "path": "/api/supervisor/control", "owner": "backend.proxy.supervisor" },
         { "method": "POST", "path": "/api/alerts/:id/transition", "owner": "backend.proxy.alerts" },
         { "method": "POST", "path": "/api/alerts/:id/notes", "owner": "backend.proxy.alerts" },
         { "method": "PATCH", "path": "/api/alerts/:id", "owner": "backend.proxy.alerts" },
@@ -115,9 +113,6 @@
       ],
       "mutationRoutes": [
         { "method": "POST", "path": "/api/delivery-events", "owner": "observability.delivery-ingest", "auth": "global-api-auth-only" },
-        { "method": "PATCH", "path": "/api/supervisor-state/:target", "owner": "supervisor.snapshot-writer", "auth": "agent-token" },
-        { "method": "POST", "path": "/api/supervisor-state/:target/heartbeat", "owner": "supervisor.snapshot-writer", "auth": "agent-token" },
-        { "method": "POST", "path": "/api/supervisor/control", "owner": "operator.supervisor-control", "auth": "bearer" },
         { "method": "POST", "path": "/api/servers/heartbeat", "owner": "server-runtime.lifecycle", "auth": "bearer" },
         { "method": "POST", "path": "/api/servers/:id/offline", "owner": "server-runtime.lifecycle", "auth": "bearer" },
         { "method": "POST", "path": "/api/servers/:id/maintenance", "owner": "operator.server-maintenance", "auth": "bearer" },
@@ -125,7 +120,6 @@
         { "method": "PATCH", "path": "/api/agents/:name", "owner": "agent-runtime.self-report", "auth": "agent-token" },
         { "method": "DELETE", "path": "/api/agents/:name", "owner": "operator.agent-admin", "auth": "bearer" },
         { "method": "POST", "path": "/api/agents/:name/undelete", "owner": "operator.agent-admin", "auth": "bearer" },
-        { "method": "POST", "path": "/api/agents/:name/supervisor", "owner": "operator.local-agent-control", "auth": "bearer-and-local" },
         { "method": "POST", "path": "/api/agents/:name/start", "owner": "operator.local-agent-control", "auth": "bearer-and-local" },
         { "method": "POST", "path": "/api/agents/:name/offline", "owner": "agent-runtime.self-report", "auth": "agent-token" },
         { "method": "POST", "path": "/api/agents/:name/heartbeat", "owner": "agent-runtime.mcp-heartbeat", "auth": "agent-token" },

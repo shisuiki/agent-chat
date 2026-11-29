@@ -280,7 +280,7 @@ describe('server dashboard mutation boundary', () => {
 
   test.each([
     ['/', ['<title>Agent Monitor</title>', 'AGENT MONITOR']],
-    ['/agents/alpha', ['<title>Agent Detail · alpha</title>', 'Agent Detail', 'id="supervisor-audit-history"']],
+    ['/agents/alpha', ['<title>Agent Detail · alpha</title>', 'Agent Detail', 'id="tab-settings"']],
     ['/alerts', ['<title>Alerts</title>', '<h1>ALERTS</h1>']],
     ['/tasks', ['<title>Tasks</title>', '<h1>TASKS</h1>']],
     ['/config', ['<title>Config</title>', '<h1>GLOBAL CONFIG</h1>']],
@@ -773,18 +773,8 @@ describe('server dashboard mutation boundary', () => {
     expect(response.text).not.toContain('const res = detailRespRaw.value;\n      if (!res.ok) return;');
   });
 
-  test('redirects agent audit page to the detail audit hash', async () => {
-    const mod = await setup();
-
-    const response = await request(mod.app).get('/agents/alpha/audit');
-
-    expect(response.status).toBe(302);
-    expect(response.headers.location).toBe('/agents/alpha#audit');
-  });
-
   test.each([
     '/agents/bad.name',
-    '/agents/bad.name/audit',
   ])('rejects invalid agent name for %s', async (route) => {
     const mod = await setup();
 

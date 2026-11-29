@@ -25,8 +25,6 @@ import os from 'os';
 import { BLOCK_PATTERNS as LOCAL_BLOCK_PATTERNS, BLOCK_TIER_HARD, BLOCK_TIER_SOFT, BLOCK_TIER_TRANSIENT } from './lib/blocked-patterns.js';
 import { createTaskGraphStore } from './lib/task-graph.js';
 import { createTaskStore } from './lib/task-store.js';
-import { createSupervisorSnapshotStore } from './lib/supervisor-snapshot-store.js';
-import { createSupervisorActionEngine } from './lib/supervisor-action-engine.js';
 import { createAlertStore, RECOVERY_MAP as ALERT_RECOVERY_MAP } from './lib/alert-store.js';
 import {
   authorizeAgentCredential as authorizeAgentCredentialAdapter,
@@ -48,8 +46,6 @@ import { buildFlowHealth } from './lib/backend/flow-health.js';
 import { buildFleetInventory } from './lib/backend/fleet-classifier.js';
 import { createSseAdapter } from './lib/backend/sse-adapter.js';
 import { createJsonStorage } from './lib/backend/storage-adapter.js';
-import { createSupervisorLifecycleManager, killTmuxSession as killSupervisorTmux } from './lib/supervisor-lifecycle-manager.js';
-import { provisionSupervisorAgent, buildSupervisorAgentRecord } from './lib/supervisor-provisioning.js';
 import { AgentStateMachine, deriveStateFromLegacy, agentExpectsMcp } from './lib/agent-state.js';
 import { assertRuntimeDir, isLocalAgentServer, resolveLocalServerId } from './lib/runtime-dir-guard.js';
 import { enforceStartupConfig } from './lib/startup-config.js';
@@ -116,7 +112,6 @@ const SWAP_ALERT_CLEAR_PCT = Number.isFinite(SWAP_ALERT_CLEAR_PCT_RAW)
   : Math.max(0, SWAP_ALERT_THRESHOLD_PCT - 5);
 const AGENT_SCOPE_MONITOR_ENABLED = (process.env.AGENT_SCOPE_MONITOR_ENABLED || 'true').trim().toLowerCase() !== 'false';
 const AGENT_SCOPE_SWEEP_INTERVAL_MS = Number.parseInt(process.env.AGENT_SCOPE_SWEEP_INTERVAL_MS || '5000', 10);
-const SUPERVISOR_LIFECYCLE_SWEEP_INTERVAL_MS = Number.parseInt(process.env.SUPERVISOR_LIFECYCLE_SWEEP_INTERVAL_MS || '60000', 10);
 const AGENT_SCOPE_ALERT_COOLDOWN_MS = Number.parseInt(process.env.AGENT_SCOPE_ALERT_COOLDOWN_MS || '60000', 10);
 const AGENT_SCOPE_ALERT_CLEAR_RATIO_RAW = Number.parseFloat(process.env.AGENT_SCOPE_ALERT_CLEAR_RATIO || '0.85');
 const AGENT_SCOPE_ALERT_CLEAR_RATIO = Number.isFinite(AGENT_SCOPE_ALERT_CLEAR_RATIO_RAW)
@@ -587,33 +582,21 @@ function normalizeRuntimeProfile(value) {
   if (value === null) return null;
   if (!value || typeof value !== 'object') return null;
   const primary = normalizeRuntimeProfileRole(value.primary);
-  const supervisor = normalizeRuntimeProfileRole(value.supervisor);
-  if (!primary && !supervisor) return null;
-  return {
-    primary: primary || null,
-    supervisor: supervisor || null,
-  };
+  if (!primary) return null;
+  return { primary };
 }
 
 function mergeRuntimeProfileApiKeys(newProfile, existingProfile) {
   if (!newProfile) return newProfile;
-  for (const role of ['primary', 'supervisor']) {
-    if (newProfile[role] && !newProfile[role].apiKey && existingProfile && existingProfile[role] && existingProfile[role].apiKey) {
-      newProfile[role] = { ...newProfile[role], apiKey: existingProfile[role].apiKey };
-    }
+  if (!newProfile.primary.apiKey && existingProfile?.primary?.apiKey) {
+    newProfile.primary = { ...newProfile.primary, apiKey: existingProfile.primary.apiKey };
   }
   return newProfile;
 }
 
 function redactRuntimeProfileSecrets(profile) {
-  if (!profile) return profile;
-  const redacted = { ...profile };
-  for (const role of ['primary', 'supervisor']) {
-    if (redacted[role] && redacted[role].apiKey) {
-      redacted[role] = { ...redacted[role], apiKey: true };
-    }
-  }
-  return redacted;
+  if (!profile?.primary?.apiKey) return profile;
+  return { ...profile, primary: { ...profile.primary, apiKey: true } };
 }
 
 function msgSeq(id) {
@@ -1123,11 +1106,6 @@ const taskStore = createTaskStore({
   initialData: taskStoreData,
   save: (data) => saveJson('tasks.json', data),
 });
-const supervisorSnapshotData = loadJsonSync('supervisor_snapshots.json', {});
-const supervisorSnapshotStore = createSupervisorSnapshotStore({
-  initialData: supervisorSnapshotData,
-  save: (data) => saveJson('supervisor_snapshots.json', data),
-});
 const alertStoreData = loadJsonSync('alerts.json', []);
 const alertStore = createAlertStore({
   initialData: alertStoreData,
@@ -1143,7 +1121,6 @@ const localRuntimeSignalDigest = new Map(); // agent -> digest of blocked/mcp/wo
 let localActivitySweepRunning = false;
 let localSwapSweepRunning = false;
 let agentScopeSweepRunning = false;
-let supervisorLifecycleSweepRunning = false;
 const SYSTEM_INFO_LOG = dataPath('system-info.jsonl');
 const AUDIT_LOG = dataPath('audit.jsonl');
 const MESSAGE_ARCHIVE_LOG = dataPath('messages-archive.jsonl');
@@ -1848,7 +1825,7 @@ const ALERT_SEVERITY_MAP = {
   agent_blocked: 'warning', mcp_missing: 'warning', agent_offline: 'warning',
   resource_alert: 'warning', agent_rule: 'warning', bridge_warning: 'warning',
   mcp_recovered: 'info', swap_clear: 'info',
-  server_takeover: 'info', supervisor_nudge: 'info', supervisor_escalation: 'warning',
+  server_takeover: 'info',
 };
 const SYSTEM_INFO_RECOVERY_DAMPENER_MS_RAW = Number.parseInt(process.env.SYSTEM_INFO_RECOVERY_DAMPENER_MS || '300000', 10);
 const SYSTEM_INFO_RECOVERY_DAMPENER_MS = Number.isFinite(SYSTEM_INFO_RECOVERY_DAMPENER_MS_RAW) && SYSTEM_INFO_RECOVERY_DAMPENER_MS_RAW > 0
@@ -2656,14 +2633,6 @@ function cleanupDeletedAgentRuntimeState(name) {
   scopePressureState.delete(name);
   notificationRouter.clearAgent(name);
 
-  // Clean up supervisor state for the deleted agent after the tombstone is durable.
-  try {
-    supervisorSnapshotStore.removeTarget(name);
-  } catch (error) {
-    console.warn(`[supervisor] failed to remove snapshot for deleted agent '${name}': ${error?.message || error}`);
-  }
-  try { killSupervisorTmux(`supervisor-${name}`); } catch { /* tmux not available */ }
-
   const agentDataDir = agentDataPath(name);
   if (existsSync(agentDataDir)) {
     try {
@@ -2887,21 +2856,6 @@ function dispatchInternalDirectMessage(payload = {}) {
   if (!result.ok) throw new Error(result.error || 'message persistence failed');
   return result.msg;
 }
-
-const supervisorActionEngine = createSupervisorActionEngine({
-  snapshotStore: supervisorSnapshotStore,
-  sendMessage: (payload) => dispatchInternalDirectMessage(payload),
-  broadcastSSE,
-  alertStore,
-});
-
-const supervisorLifecycleManager = createSupervisorLifecycleManager({
-  getAgents: () => agents,
-  getRuntime: (name) => ensureAgentRuntimeRecord(name),
-  snapshotStore: supervisorSnapshotStore,
-  isAgentRecord,
-  broadcastSSE,
-});
 
 function normalizeInboxGateReason(value) {
   const raw = (typeof value === 'string') ? value.trim() : '';
@@ -4700,12 +4654,10 @@ function runAsyncSweep(label, fn, stateKey) {
   if (stateKey === 'localActivity' && localActivitySweepRunning) return;
   if (stateKey === 'localSwap' && localSwapSweepRunning) return;
   if (stateKey === 'agentScope' && agentScopeSweepRunning) return;
-  if (stateKey === 'supervisorLifecycle' && supervisorLifecycleSweepRunning) return;
 
   if (stateKey === 'localActivity') localActivitySweepRunning = true;
   if (stateKey === 'localSwap') localSwapSweepRunning = true;
   if (stateKey === 'agentScope') agentScopeSweepRunning = true;
-  if (stateKey === 'supervisorLifecycle') supervisorLifecycleSweepRunning = true;
 
   Promise.resolve()
     .then(fn)
@@ -4716,7 +4668,6 @@ function runAsyncSweep(label, fn, stateKey) {
       if (stateKey === 'localActivity') localActivitySweepRunning = false;
       if (stateKey === 'localSwap') localSwapSweepRunning = false;
       if (stateKey === 'agentScope') agentScopeSweepRunning = false;
-      if (stateKey === 'supervisorLifecycle') supervisorLifecycleSweepRunning = false;
     });
 }
 
@@ -5506,151 +5457,6 @@ app.get('/health', (_req, res) => {
   });
 });
 
-// ── Supervisor audit (v2 — per-agent supervisor snapshot store) ───────
-const _tokenFromSupervisorTarget = r => `supervisor-${r.params?.target || ''}`;
-function respondSupervisorSnapshotError(res, error, fallbackMessage) {
-  if (error.code === 'snapshot_persistence_failed') return res.status(503).json({ error: error.message });
-  if (error.code) return res.status(400).json({ error: error.message });
-  return res.status(500).json({ error: fallbackMessage });
-}
-
-app.patch('/api/supervisor-state/:target', requireAgentToken(_tokenFromSupervisorTarget), (req, res) => {
-  const target = normalizeAgentName(req.params.target);
-  if (!target) return res.status(400).json({ error: 'invalid target agent name' });
-  const supervisorName = `supervisor-${target}`;
-  // Require supervisor agent to be registered
-  if (!isAgentRecord(agents[supervisorName])) {
-    return res.status(403).json({ error: `supervisor agent '${supervisorName}' is not registered` });
-  }
-  // Fail closed: require token to be provisioned (not just registered)
-  if (!agentTokens.get(supervisorName)) {
-    return res.status(403).json({ error: `supervisor agent '${supervisorName}' has no token provisioned` });
-  }
-
-  try {
-    // Renew lease BEFORE assessment so lifecycleState is accurate
-    supervisorSnapshotStore.renewLease(target, supervisorName);
-    const { snapshot, event } = supervisorSnapshotStore.updateAssessment(target, supervisorName, req.body || {});
-    broadcastSSE('supervisor_audit', event);
-    supervisorActionEngine.evaluateAction(target, snapshot);
-    return res.json({ ok: true, snapshot });
-  } catch (error) {
-    return respondSupervisorSnapshotError(res, error, 'failed to update supervisor state');
-  }
-});
-
-app.post('/api/supervisor-state/:target/heartbeat', requireAgentToken(_tokenFromSupervisorTarget), (req, res) => {
-  const target = normalizeAgentName(req.params.target);
-  if (!target) return res.status(400).json({ error: 'invalid target agent name' });
-  const supervisorName = `supervisor-${target}`;
-  if (!isAgentRecord(agents[supervisorName])) {
-    return res.status(403).json({ error: `supervisor agent '${supervisorName}' is not registered` });
-  }
-  if (!agentTokens.get(supervisorName)) {
-    return res.status(403).json({ error: `supervisor agent '${supervisorName}' has no token provisioned` });
-  }
-  supervisorSnapshotStore.renewLease(target, supervisorName);
-  return res.json({ ok: true, target, leaseRenewed: true });
-});
-
-app.get('/api/supervisor/status', (_req, res) => {
-  res.json(supervisorSnapshotStore.getStatus(agents));
-});
-
-app.get('/api/supervisor/agents', (_req, res) => {
-  // Iterate live candidate set, enrich with snapshot store
-  const agentList = Object.values(agents).filter(isAgentRecord);
-  const summaries = agentList.map(a => {
-    const snapshot = supervisorSnapshotStore.getTarget(a.name);
-    return {
-      name: a.name,
-      online: a.online,
-      task: a.task || null,
-      state: snapshot ? {
-        lastStatus: snapshot.state,
-        classification: snapshot.classification,
-        consecutiveNegative: snapshot.consecutiveNegative,
-        lastReason: snapshot.reason,
-        lastJudgedAt: snapshot.assessed_at_ms || null,
-        lifecycleState: snapshot.lifecycleState,
-      } : null,
-    };
-  });
-  res.json({
-    status: supervisorSnapshotStore.getStatus(agents),
-    agents: summaries,
-  });
-});
-
-app.get('/api/supervisor/agents/:name', (req, res) => {
-  const agentName = normalizeAgentName(req.params.name);
-  if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
-  if (!isAgentRecord(agents[agentName])) return res.status(404).json({ error: 'agent not found' });
-  const limitRaw = Number.parseInt(req.query.limit, 10);
-  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 500) : 120;
-  const snapshot = supervisorSnapshotStore.getTarget(agentName);
-  const agentEvents = supervisorSnapshotStore.getEvents(agentName, limit);
-  const agent = agents[agentName];
-  return res.json({
-    name: agentName,
-    task: agent.task || null,
-    state: snapshot ? {
-      lastStatus: snapshot.state,
-      classification: snapshot.classification,
-      consecutiveNegative: snapshot.consecutiveNegative,
-      lastReason: snapshot.reason,
-      lastDomain: snapshot.domain,
-      lastPattern: snapshot.pattern,
-      lastSuggestion: snapshot.suggested_action,
-      lastJudgedAt: snapshot.assessed_at_ms || null,
-      lastWarningAt: snapshot.lastWarningAt,
-      lastNudgeAt: snapshot.lastNudgeAt,
-      lastNudgeCount: snapshot.lastNudgeCount,
-      lastEscalationAt: snapshot.lastEscalationAt,
-      lastEscalationCount: snapshot.lastEscalationCount,
-      lastEventId: snapshot.lastEventId,
-      lifecycleState: snapshot.lifecycleState,
-    } : null,
-    latest: agentEvents.length ? agentEvents[agentEvents.length - 1] : null,
-    events: agentEvents,
-  });
-});
-
-app.get('/api/supervisor/control', (_req, res) => {
-  return res.json(supervisorSnapshotStore.getControl(agents));
-});
-
-app.post('/api/supervisor/control', requireBearer, (req, res) => {
-  const body = req.body || {};
-
-  if (Object.prototype.hasOwnProperty.call(body, 'allowedAgents')) {
-    return res.status(400).json({
-      error: 'allowedAgents is read-only in per-agent supervisor model — provision/deprovision supervisor agents to change membership',
-    });
-  }
-
-  if (!Object.prototype.hasOwnProperty.call(body, 'enabled')) {
-    return res.status(400).json({ error: 'no control fields provided' });
-  }
-
-  if (typeof body.enabled !== 'boolean') {
-    return res.status(400).json({ error: 'enabled must be boolean' });
-  }
-
-  try {
-    supervisorSnapshotStore.setEnabled(body.enabled);
-    if (body.enabled) {
-      try { supervisorLifecycleManager.sweepAll(); } catch (_) { /* best-effort */ }
-    }
-    const control = supervisorSnapshotStore.getControl(agents);
-    const status = supervisorSnapshotStore.getStatus(agents);
-    auditLog(req, { summary: { enabled: body.enabled } });
-    return res.json({ ok: true, control, status });
-  } catch (error) {
-    return respondSupervisorSnapshotError(res, error, 'failed to update supervisor control');
-  }
-});
-
 // ── Server heartbeats ─────────────────────────────────────────────────
 app.post('/api/servers/heartbeat', requireBearer, (req, res) => {
   const serverId = normalizeServer(req.body?.server);
@@ -6121,31 +5927,6 @@ app.post('/api/agents/:name/undelete', requireBearer, (req, res) => {
   res.json({ ok: true, undeleted: true, name: agentName });
 });
 
-app.post('/api/agents/:name/supervisor', requireBearer, (req, res) => {
-  if (!isLocalRequest(req)) return res.status(403).json({ error: 'local-only endpoint' });
-  const agentName = normalizeAgentName(req.params.name);
-  if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
-  const agent = agents[agentName];
-  if (!isAgentRecord(agent)) return res.status(404).json({ error: 'agent not found' });
-  const supervisorName = `supervisor-${agentName}`;
-  if (agents[supervisorName] && isAgentRecord(agents[supervisorName])) {
-    return res.json({ ok: true, alreadyExists: true, supervisor: supervisorName });
-  }
-  try {
-    provisionSupervisorAgent(agentName);
-  } catch (e) {
-    console.error(`[supervisor-provision] failed for ${agentName}:`, e.message);
-    return res.status(500).json({ error: 'provisioning failed', detail: e.message });
-  }
-  const record = buildSupervisorAgentRecord(supervisorName, agentName);
-  agents[supervisorName] = record;
-  saveAgents();
-  try { supervisorLifecycleManager.sweepAll(); } catch (_) { /* best-effort */ }
-  auditLog(req, { agent: agentName, summary: { action: 'provision-supervisor', supervisor: supervisorName } });
-  console.log(`[supervisor-provision] provisioned ${supervisorName} for ${agentName}`);
-  res.json({ ok: true, supervisor: supervisorName });
-});
-
 app.get('/api/agents/:name/launch-env', requireBearer, (req, res) => {
   if (!isLocalRequest(req)) return res.status(403).json({ error: 'local-only endpoint' });
   const agentName = normalizeAgentName(req.params.name);
@@ -6566,36 +6347,13 @@ app.get('/api/tasks', (req, res) => {
   if (offset > 0 || limit !== null) {
     taskRows = taskRows.slice(offset, limit === null ? undefined : offset + limit);
   }
-  const tasks = taskRows.map(task => {
-    if (!task.assignee) return task;
-    const snapshot = supervisorSnapshotStore.getTarget(task.assignee);
-    if (!snapshot) return task;
-    return { ...task, health: { state: snapshot.state, confidence: snapshot.confidence, reason: snapshot.reason, suggested_action: snapshot.suggested_action, domain: snapshot.domain, pattern: snapshot.pattern, assessed_at: snapshot.assessed_at, assessed_by: snapshot.supervisor } };
-  });
-  return res.json(tasks);
+  return res.json(taskRows);
 });
 
 app.get('/api/tasks/:id', (req, res) => {
   const task = taskStore.getTask(req.params.id);
   if (!task) return res.status(404).json({ error: 'task not found' });
-  // Read-through: enrich health from supervisor snapshot store
-  const enriched = { ...task };
-  if (task.assignee) {
-    const snapshot = supervisorSnapshotStore.getTarget(task.assignee);
-    if (snapshot) {
-      enriched.health = {
-        state: snapshot.state,
-        confidence: snapshot.confidence,
-        reason: snapshot.reason,
-        suggested_action: snapshot.suggested_action,
-        domain: snapshot.domain,
-        pattern: snapshot.pattern,
-        assessed_at: snapshot.assessed_at,
-        assessed_by: snapshot.supervisor,
-      };
-    }
-  }
-  return res.json(enriched);
+  return res.json(task);
 });
 
 app.patch('/api/tasks/:id', requireBearer, (req, res) => {
@@ -6664,12 +6422,7 @@ app.post('/api/tasks/:id/comments', requireBearer, (req, res) => {
 app.get('/api/agents/:name/tasks', (req, res) => {
   const name = normalizeAgentName(req.params.name);
   if (!name) return res.status(400).json({ error: 'invalid agent name' });
-  const snapshot = supervisorSnapshotStore.getTarget(name);
-  const tasks = taskStore.listTasks({ assignee: name }).map(task => {
-    if (!snapshot) return task;
-    return { ...task, health: { state: snapshot.state, confidence: snapshot.confidence, reason: snapshot.reason, suggested_action: snapshot.suggested_action, domain: snapshot.domain, pattern: snapshot.pattern, assessed_at: snapshot.assessed_at, assessed_by: snapshot.supervisor } };
-  });
-  return res.json(tasks);
+  return res.json(taskStore.listTasks({ assignee: name }));
 });
 
 // ── Framework Presets CRUD ─────────────────────────────────────────────
@@ -7929,9 +7682,6 @@ function startBackgroundLoops() {
 
   scheduleAdaptiveSweepLoop('sweepAgentScopePressure', sweepAgentScopePressure, 'agentScope', AGENT_SCOPE_SWEEP_INTERVAL_MS);
 
-  // Supervisor lifecycle sweep — manages per-agent supervisor tmux sessions
-  scheduleAdaptiveSweepLoop('sweepSupervisorLifecycle', () => supervisorLifecycleManager.sweepAll(), 'supervisorLifecycle', SUPERVISOR_LIFECYCLE_SWEEP_INTERVAL_MS);
-
   // Prune resolved alerts every hour
   trackLifecycleInterval(() => { alertStore.pruneResolved(); }, 3600_000);
 }
@@ -7957,8 +7707,6 @@ export function startServer({ port = PORT, host = '127.0.0.1' } = {}) {
       runAsyncSweep('sweepLocalActivityDurations', sweepLocalActivityDurations, 'localActivity');
       runAsyncSweep('sweepLocalSwapPressure', sweepLocalSwapPressure, 'localSwap');
       runAsyncSweep('sweepAgentScopePressure', sweepAgentScopePressure, 'agentScope');
-      runAsyncSweep('sweepSupervisorLifecycle', () => supervisorLifecycleManager.sweepAll(), 'supervisorLifecycle');
-      try { const orphans = supervisorLifecycleManager.cleanOrphanSessions(); if (orphans.length) console.log(`  Cleaned ${orphans.length} orphan supervisor session(s): ${orphans.join(', ')}`); } catch { /* tmux not available */ }
       console.log(`Agent Chat v2 backend listening on http://${host}:${port}`);
       const agentCount = Object.values(agents).filter(isAgentRecord).length;
       console.log(`  Agents: ${agentCount}, Messages: ${messages.length}, Groups: ${Object.keys(groups).length}`);

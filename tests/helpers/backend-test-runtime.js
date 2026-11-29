@@ -30,7 +30,6 @@ export async function createBackendTestContext(prefix, seed = {}) {
   writeJson(path.join(dataDir, 'agent_runtime.json'), seed.agentRuntime || {});
   writeJson(path.join(dataDir, 'alerts.json'), seed.alerts || []);
   writeJson(path.join(dataDir, 'framework-presets.json'), seed.frameworkPresets || []);
-  writeJson(path.join(dataDir, 'supervisor_state.json'), seed.supervisorState || { agents: {}, selectionCursor: 0 });
   writeJson(path.join(dataDir, 'local_activity_sweep.json'), { selectionCursor: 0 });
   if (seed.deletedAgents) writeJson(path.join(dataDir, 'deleted_agents.json'), seed.deletedAgents);
   writeJson(path.join(dataDir, '.msg_counter'), seed.msgCounter || 0);
@@ -52,7 +51,6 @@ export async function createBackendTestContext(prefix, seed = {}) {
     'AGENT_CHAT_RUNTIME_DIR',
     'AGENT_CHAT_SERVER',
     'AGENT_CHAT_RECORD_LOCAL_SERVER',
-    'SUPERVISOR_ENABLED',
     'AGENT_SCOPE_MONITOR_ENABLED',
     'AGENT_JSON_WRITE_BATCH_MS',
     'AGENT_BLOCKED_INFO_AGGREGATE_WINDOW_MS',
@@ -67,7 +65,6 @@ export async function createBackendTestContext(prefix, seed = {}) {
   process.env.AGENT_CHAT_RUNTIME_DIR = runtimeDir;
   delete process.env.AGENT_CHAT_SERVER;
   delete process.env.AGENT_CHAT_RECORD_LOCAL_SERVER;
-  process.env.SUPERVISOR_ENABLED = 'false';
   process.env.AGENT_SCOPE_MONITOR_ENABLED = 'false';
   process.env.AGENT_JSON_WRITE_BATCH_MS = '0';
   process.env.AGENT_BLOCKED_INFO_AGGREGATE_WINDOW_MS = '0';

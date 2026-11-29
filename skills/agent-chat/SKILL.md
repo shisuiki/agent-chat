@@ -143,7 +143,7 @@ systemctl status agent-chat-stable-autodeploy --no-pager
 
 ### Bearer Token
 - Set via `API_TOKEN` env var
-- Required for admin routes (task creation, alert management, supervisor control)
+- Required for admin routes (task creation, alert management)
 - Pass as `Authorization: Bearer <token>`
 
 ### Agent Token
@@ -182,4 +182,3 @@ Alerts are ingested automatically from system events or manually via `POST /api/
 - `lib/alert-store.js`: alert ticket management
 - `lib/task-store.js`: task management
 - `lib/task-graph.js`: DAG-based task orchestration
-- `lib/supervisor-action-engine.js`: LLM-based focus audit with nudge/escalation

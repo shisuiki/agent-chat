@@ -13,7 +13,6 @@ import { createDashboardMutationBoundary } from './lib/dashboard/request-boundar
 import { installDashboardPageRoutes } from './lib/dashboard/page-routes.js';
 import {
   installAlertProxyRoutes,
-  installSupervisorProxyRoutes,
   installTaskProxyRoutes,
 } from './lib/dashboard/proxy-routes.js';
 
@@ -1641,12 +1640,8 @@ function normalizeRuntimeProfileMeta(value) {
   if (value === null) return null;
   if (!value || typeof value !== 'object') return null;
   const primary = normalizeRuntimeProfileRole(value.primary);
-  const supervisor = normalizeRuntimeProfileRole(value.supervisor);
-  if (!primary && !supervisor) return null;
-  return {
-    primary: primary || null,
-    supervisor: supervisor || null,
-  };
+  if (!primary) return null;
+  return { primary };
 }
 
 app.get('/api/agents/detail/:name', async (req, res) => {
@@ -2311,7 +2306,6 @@ app.delete('/api/framework-presets/:id', async (req, res) => {
 });
 
 installTaskProxyRoutes(app, { backendBaseUrl: BACKEND_V2_URL, backendFetch });
-installSupervisorProxyRoutes(app, { backendBaseUrl: BACKEND_V2_URL, backendFetch });
 
 // SSE for queue updates (reuse existing SSE clients, send typed events)
 function queueSnapshot() {

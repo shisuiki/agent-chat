@@ -1,6 +1,6 @@
 # Agent Role & Scope Editing Guide
 
-This file defines the canonical workflow to edit agent responsibility/scope inputs used by supervisor.
+This file defines the canonical workflow to edit agent responsibility/scope inputs.
 
 ## Required Files Per Agent
 
@@ -14,8 +14,6 @@ Required sections:
   - `## Boundaries`
 - `plan.md`:
   - `## Current`
-
-Supervisor will mark an agent as `skipped: missing-doc-sections` if these sections are missing.
 
 ## Editing Rules
 
@@ -33,13 +31,13 @@ Validate all known agents:
 npm run audit:agent-docs
 ```
 
-Validate only supervisor-active candidates:
+Validate only active agents:
 
 ```bash
 npm run audit:agent-docs -- --active
 ```
 
-`--active` mirrors supervisor candidate filters when backend API is reachable: `online=true`, tmux target present, `activeNow=true`, `blocked!=true`.
+`--active` filters candidates when backend API is reachable: `online=true`, tmux target present, `activeNow=true`, `blocked!=true`.
 
 JSON output for automation:
 

@@ -32,18 +32,15 @@ async function importBackend(seed = {}) {
   writeJson(path.join(dataDir, 'cursors.json'), seed.cursors || {});
   writeJson(path.join(dataDir, 'servers.json'), seed.servers || {});
   writeJson(path.join(dataDir, 'agent_runtime.json'), seed.agentRuntime || {});
-  writeJson(path.join(dataDir, 'supervisor_state.json'), seed.supervisorState || { agents: {}, selectionCursor: 0 });
   writeJson(path.join(dataDir, 'local_activity_sweep.json'), { selectionCursor: 0 });
   writeJson(path.join(dataDir, '.msg_counter'), 0);
 
   normalizationEnvSnapshot = snapshotEnv([
     'AGENT_CHAT_RUNTIME_DIR',
-    'SUPERVISOR_ENABLED',
     'AGENT_SCOPE_MONITOR_ENABLED',
     'AGENT_JSON_WRITE_BATCH_MS',
   ]);
   process.env.AGENT_CHAT_RUNTIME_DIR = runtimeDir;
-  process.env.SUPERVISOR_ENABLED = 'false';
   process.env.AGENT_SCOPE_MONITOR_ENABLED = 'false';
   process.env.AGENT_JSON_WRITE_BATCH_MS = '0';
 

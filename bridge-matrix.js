@@ -109,11 +109,9 @@ const SYSTEM_INFO_ALERT_SEVERITY_MAP = {
   resource_alert: 'warning',
   agent_rule: 'warning',
   bridge_warning: 'warning',
-  supervisor_escalation: 'warning',
   mcp_recovered: 'info',
   swap_clear: 'info',
   server_takeover: 'info',
-  supervisor_nudge: 'info',
 };
 const SYSTEM_INFO_WARNING_COOLDOWN_MS_RAW = Number.parseInt(process.env.BRIDGE_SYSTEM_INFO_WARNING_COOLDOWN_MS || '300000', 10);
 const SYSTEM_INFO_WARNING_COOLDOWN_MS = Number.isFinite(SYSTEM_INFO_WARNING_COOLDOWN_MS_RAW) && SYSTEM_INFO_WARNING_COOLDOWN_MS_RAW > 0

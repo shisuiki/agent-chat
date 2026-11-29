@@ -581,12 +581,6 @@ SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK=""
 SAVED_RUNTIME_PROFILE_PRIMARY_MODEL=""
 SAVED_RUNTIME_PROFILE_PRIMARY_EXTRA_ARGS=""
 SAVED_RUNTIME_PROFILE_PRIMARY_JSON=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_PROVIDER=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_MODEL=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_REASONING=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_FRAMEWORK=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_EXTRA_ARGS=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_JSON=""
 if [ -f "$META_FILE" ]; then
   SAVED_PATH=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('path',''))" 2>/dev/null || true)
   SAVED_TYPE=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('type',''))" 2>/dev/null || true)
@@ -604,13 +598,7 @@ if [ -f "$META_FILE" ]; then
   SAVED_RUNTIME_PROFILE_PRIMARY_EXTRA_ARGS=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('extraArgs')) or '')" 2>/dev/null || true)
   SAVED_RUNTIME_PROFILE_PRIMARY_API_BASE_URL=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('apiBaseUrl')) or '')" 2>/dev/null || true)
   SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('apiKey')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_PROVIDER=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('provider')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_MODEL=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('model')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_REASONING=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('reasoning')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_FRAMEWORK=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('framework')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_EXTRA_ARGS=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('extraArgs')) or '')" 2>/dev/null || true)
   SAVED_RUNTIME_PROFILE_PRIMARY_JSON=$(python3 -c "import json; d=json.load(open('$META_FILE')); v=((d.get('runtimeProfile') or {}).get('primary')); print(json.dumps(v, separators=(',',':')) if isinstance(v, dict) else '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_JSON=$(python3 -c "import json; d=json.load(open('$META_FILE')); v=((d.get('runtimeProfile') or {}).get('supervisor')); print(json.dumps(v, separators=(',',':')) if isinstance(v, dict) else '')" 2>/dev/null || true)
 fi
 
 # Apply defaults from meta
@@ -1714,21 +1702,6 @@ if [ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_API_BASE_URL:-}" ]; then
 fi
 if [ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY:-}" ]; then
   write_launch_env "ANTHROPIC_API_KEY" "$SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_SUPERVISOR_PROVIDER:-}" ]; then
-  write_launch_env "SUPERVISOR_LLM_PROVIDER" "$SAVED_RUNTIME_PROFILE_SUPERVISOR_PROVIDER"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_SUPERVISOR_MODEL:-}" ]; then
-  write_launch_env "SUPERVISOR_LLM_MODEL" "$SAVED_RUNTIME_PROFILE_SUPERVISOR_MODEL"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_SUPERVISOR_REASONING:-}" ]; then
-  write_launch_env "AGENTCHAT_SUPERVISOR_REASONING_PROFILE" "$SAVED_RUNTIME_PROFILE_SUPERVISOR_REASONING"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_SUPERVISOR_FRAMEWORK:-}" ]; then
-  write_launch_env "AGENTCHAT_SUPERVISOR_FRAMEWORK" "$SAVED_RUNTIME_PROFILE_SUPERVISOR_FRAMEWORK"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_SUPERVISOR_EXTRA_ARGS:-}" ]; then
-  write_launch_env "AGENTCHAT_SUPERVISOR_EXTRA_ARGS" "$SAVED_RUNTIME_PROFILE_SUPERVISOR_EXTRA_ARGS"
 fi
 if [ "$IS_V1_AGENT" = "1" ]; then
   write_launch_env "AGENTCHAT_AGENT_ID" "${SAVED_AGENT_ID:-}"

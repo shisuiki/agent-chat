@@ -34,8 +34,6 @@ Task state lives in the shared control-plane object, not in `docs/plan.md` alone
 - resume active work on the same task: `./task-writer resume`
 - mark the current batch done: `./task-writer done`
 
-The supervisor-local sibling workspace lives at `../supervisor/`. It keeps supervisor-local plan/progress state only; it must not become a second task or runtime-profile truth source.
-
 ## Directory contract
 
 | Path | Purpose | Agent writes? |
@@ -45,7 +43,6 @@ The supervisor-local sibling workspace lives at `../supervisor/`. It keeps super
 | `data/` | Runtime tool caches (e.g. mcp-media-cache) | Managed by tools, not by agent |
 | `.claude/` | Claude settings | Managed by system; read for debugging |
 | `../state/` | Runtime state: locks, resume-id | System-owned — do not edit |
-| `../supervisor/` | Supervisor-local sibling workspace | Read as needed; do not treat it as canonical task state |
 | Root `AGENTS.md` | Framework entry file equivalent to `CLAUDE.md` | No — system-provisioned |
 | Root `CLAUDE.md` | Framework entry file equivalent to `AGENTS.md` | No — system-provisioned |
 

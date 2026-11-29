@@ -20,7 +20,6 @@ function createRuntimeDir(prefix) {
   writeJson(path.join(dataDir, 'cursors.json'), {});
   writeJson(path.join(dataDir, 'servers.json'), {});
   writeJson(path.join(dataDir, 'agent_runtime.json'), {});
-  writeJson(path.join(dataDir, 'supervisor_state.json'), { agents: {}, selectionCursor: 0 });
   writeJson(path.join(dataDir, 'local_activity_sweep.json'), { selectionCursor: 0 });
   return runtimeDir;
 }
@@ -52,7 +51,6 @@ function rememberEnv(keys) {
 
 async function importBackend(runtimeDir) {
   process.env.AGENT_CHAT_RUNTIME_DIR = runtimeDir;
-  process.env.SUPERVISOR_ENABLED = 'false';
   process.env.AGENT_SCOPE_MONITOR_ENABLED = 'false';
   process.env.AGENT_JSON_WRITE_BATCH_MS = '0';
   delete process.env.API_TOKEN;
@@ -106,7 +104,6 @@ describe('backend-v2 lifecycle', () => {
         env: {
           ...process.env,
           AGENT_CHAT_RUNTIME_DIR: probeRuntimeDir,
-          SUPERVISOR_ENABLED: 'false',
           AGENT_SCOPE_MONITOR_ENABLED: 'false',
           AGENT_JSON_WRITE_BATCH_MS: '0',
         },
@@ -121,7 +118,6 @@ describe('backend-v2 lifecycle', () => {
   test('stopServer clears timers and signal listeners started by startServer', async () => {
     restoreEnv = rememberEnv([
       'AGENT_CHAT_RUNTIME_DIR',
-      'SUPERVISOR_ENABLED',
       'AGENT_SCOPE_MONITOR_ENABLED',
       'AGENT_JSON_WRITE_BATCH_MS',
       'API_TOKEN',
@@ -149,7 +145,6 @@ describe('backend-v2 lifecycle', () => {
   test('stopServer cancels pending EADDRINUSE listen retry', async () => {
     restoreEnv = rememberEnv([
       'AGENT_CHAT_RUNTIME_DIR',
-      'SUPERVISOR_ENABLED',
       'AGENT_SCOPE_MONITOR_ENABLED',
       'AGENT_JSON_WRITE_BATCH_MS',
       'API_TOKEN',

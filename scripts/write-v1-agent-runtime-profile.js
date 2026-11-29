@@ -7,17 +7,11 @@ function parseArgs(argv) {
     workdir: '',
     webUrl: '',
     clearPrimary: false,
-    clearSupervisor: false,
     primaryFramework: '',
     primaryProvider: '',
     primaryModel: '',
     primaryReasoning: '',
     primaryExtraArgs: '',
-    supervisorFramework: '',
-    supervisorProvider: '',
-    supervisorModel: '',
-    supervisorReasoning: '',
-    supervisorExtraArgs: '',
   };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -31,10 +25,6 @@ function parseArgs(argv) {
     }
     if (token === '--clear-primary') {
       args.clearPrimary = true;
-      continue;
-    }
-    if (token === '--clear-supervisor') {
-      args.clearSupervisor = true;
       continue;
     }
     if (token === '--primary-framework' && argv[i + 1]) {
@@ -57,26 +47,6 @@ function parseArgs(argv) {
       args.primaryExtraArgs = argv[++i];
       continue;
     }
-    if (token === '--supervisor-framework' && argv[i + 1]) {
-      args.supervisorFramework = argv[++i];
-      continue;
-    }
-    if (token === '--supervisor-provider' && argv[i + 1]) {
-      args.supervisorProvider = argv[++i];
-      continue;
-    }
-    if (token === '--supervisor-model' && argv[i + 1]) {
-      args.supervisorModel = argv[++i];
-      continue;
-    }
-    if (token === '--supervisor-reasoning' && argv[i + 1]) {
-      args.supervisorReasoning = argv[++i];
-      continue;
-    }
-    if (token === '--supervisor-extra-args' && argv[i + 1]) {
-      args.supervisorExtraArgs = argv[++i];
-      continue;
-    }
     if (token === '-h' || token === '--help') {
       args.help = true;
       continue;
@@ -93,17 +63,11 @@ Options:
   --workdir <path>                 Agent workdir (default: cwd)
   --web-url <url>                  Override AGENT_CHAT_WEB_URL / AGENT_CHAT_WEB_PORT resolution
   --clear-primary                  Remove runtimeProfile.primary
-  --clear-supervisor               Remove runtimeProfile.supervisor
   --primary-framework <value>
   --primary-provider <value>
   --primary-model <value>
   --primary-reasoning <value>
   --primary-extra-args <value>
-  --supervisor-framework <value>
-  --supervisor-provider <value>
-  --supervisor-model <value>
-  --supervisor-reasoning <value>
-  --supervisor-extra-args <value>
 `);
 }
 
@@ -136,12 +100,8 @@ function normalizeRuntimeProfile(value) {
   if (value === null) return null;
   if (!value || typeof value !== 'object') return null;
   const primary = normalizeRole(value.primary);
-  const supervisor = normalizeRole(value.supervisor);
-  if (!primary && !supervisor) return null;
-  return {
-    primary: primary || null,
-    supervisor: supervisor || null,
-  };
+  if (!primary) return null;
+  return { primary };
 }
 
 function parsePositiveInt(value, fallback) {
@@ -160,16 +120,14 @@ function resolveWorkdir(raw) {
   return raw ? path.resolve(raw) : process.cwd();
 }
 
-function resolveRoleUpdate(args, roleName, existingRole) {
-  const prefix = roleName === 'primary' ? 'primary' : 'supervisor';
-  const clear = prefix === 'primary' ? args.clearPrimary : args.clearSupervisor;
-  if (clear) return null;
+function resolvePrimaryUpdate(args, existingRole) {
+  if (args.clearPrimary) return null;
   const updates = {
-    framework: args[`${prefix}Framework`],
-    provider: args[`${prefix}Provider`],
-    model: args[`${prefix}Model`],
-    reasoning: args[`${prefix}Reasoning`],
-    extraArgs: args[`${prefix}ExtraArgs`],
+    framework: args.primaryFramework,
+    provider: args.primaryProvider,
+    model: args.primaryModel,
+    reasoning: args.primaryReasoning,
+    extraArgs: args.primaryExtraArgs,
   };
   const hasUpdate = Object.values(updates).some((value) => String(value || '').trim());
   if (!hasUpdate) return normalizeRole(existingRole);
@@ -184,8 +142,7 @@ function buildNextRuntimeProfile(manifest, args) {
     ? manifest.runtimeProfile
     : {};
   return normalizeRuntimeProfile({
-    primary: resolveRoleUpdate(args, 'primary', current.primary),
-    supervisor: resolveRoleUpdate(args, 'supervisor', current.supervisor),
+    primary: resolvePrimaryUpdate(args, current.primary),
   });
 }
 

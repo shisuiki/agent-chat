@@ -286,16 +286,6 @@ Most local configuration lives in `.env`. The installer creates it from `.env.ex
 | `MATRIX_TRUST_MODE` | `audit` | Room trust policy: `enforce`, `audit`, or `off` |
 | `MATRIX_OPERATOR_MXIDS` | empty | Matrix users allowed to operate privileged commands |
 
-### Supervisor and LLM
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `SUPERVISOR_ENABLED` | `false` | Enable supervisor loops |
-| `SUPERVISOR_LLM_PROVIDER` | `deepseek` | Supervisor model provider |
-| `SUPERVISOR_LLM_MODEL` | `deepseek-chat` | Supervisor model |
-| `SUPERVISOR_LLM_KEY` | placeholder | Provider API key |
-| `SUPERVISOR_LIFECYCLE_SWEEP_INTERVAL_MS` | `60000` | Supervisor lifecycle sweep interval |
-
 ### Remote and Release Gates
 
 | Variable | Default | Meaning |

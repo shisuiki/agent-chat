@@ -117,9 +117,6 @@ start_shard "backend api" \
   tests/api-framework-presets.test.js \
   tests/api-tasks.test.js \
   tests/alert-store.test.js \
-  tests/supervisor-snapshot-store.test.js \
-  tests/supervisor-action-engine.test.js \
-  tests/api-supervisor-v2.test.js \
   tests/api-agents.test.js \
   tests/api-audit.test.js \
   tests/api-provenance.test.js \
@@ -151,7 +148,6 @@ start_shard "contracts and cli" \
   tests/cli-agent-status.test.js \
   tests/cli-fleet.test.js \
   tests/cli-resume-id.test.js \
-  tests/supervisor-writer-cli.test.js \
   tests/verify-remote-cli.test.js \
   tests/verify-cd-preflight.test.js \
   tests/verify-ci-timeout.test.js \

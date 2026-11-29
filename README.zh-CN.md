@@ -286,16 +286,6 @@ agentchat verify-remote --samples 2 --interval 16 --expect-version <short-sha>
 | `MATRIX_TRUST_MODE` | `audit` | 房间信任策略：`enforce`、`audit` 或 `off` |
 | `MATRIX_OPERATOR_MXIDS` | 空 | 允许执行高权限命令的 Matrix 用户 |
 
-### Supervisor 与 LLM
-
-| 变量 | 默认值 | 含义 |
-| --- | --- | --- |
-| `SUPERVISOR_ENABLED` | `false` | 启用 supervisor 循环 |
-| `SUPERVISOR_LLM_PROVIDER` | `deepseek` | Supervisor 模型提供商 |
-| `SUPERVISOR_LLM_MODEL` | `deepseek-chat` | Supervisor 模型 |
-| `SUPERVISOR_LLM_KEY` | 占位值 | 提供商 API key |
-| `SUPERVISOR_LIFECYCLE_SWEEP_INTERVAL_MS` | `60000` | Supervisor 生命周期扫描间隔 |
-
 ### 远程与发布门禁
 
 | 变量 | 默认值 | 含义 |

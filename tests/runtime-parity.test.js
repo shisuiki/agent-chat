@@ -49,7 +49,6 @@ describe('runtime parity regressions', () => {
       expect(source).not.toContain('Bulk-export all AGENT_CHAT_* vars');
       expect(source).not.toContain('awk \'index($0, "AGENT_CHAT_") == 1\'');
       expect(source).not.toContain('write_launch_env "AGENTCHAT_RUNTIME_PROFILE_PRIMARY_JSON"');
-      expect(source).not.toContain('write_launch_env "AGENTCHAT_RUNTIME_PROFILE_SUPERVISOR_JSON"');
       expect(source).not.toContain('write_launch_env "AGENTCHAT_AGENT_MODEL_VERSION"');
       expect(source).not.toContain('write_launch_env "AGENTCHAT_AGENT_HOME"');
       expect(source).not.toContain('write_launch_env "AGENTCHAT_AGENT_WORKDIR"');

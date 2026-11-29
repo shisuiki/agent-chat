@@ -4813,8 +4813,12 @@ async function pushNotify(agentName, msg) {
     const humanHint = hasHuman
       ? (hasOperatorHuman || hasNonMatrixHuman ? ' This includes messages from your human operator.' : ' This includes human messages (via Matrix).')
       : '';
+    const hasGroupUnread = unread.some(m => m.group);
+    const groupReplyHint = hasMcp && hasGroupUnread
+      ? ' Reply to group messages in their group with post(group=...), not send_message.'
+      : '';
     const processHint = hasMcp
-      ? ' FIRST ACTION: call check_inbox() now. Read ALL messages there before doing anything else. DO ALL JOBS before replying. After ALL WORK is done, send required replies.'
+      ? ` FIRST ACTION: call check_inbox() now. Read ALL messages there before doing anything else. DO ALL JOBS before replying. After ALL WORK is done, send required replies.${groupReplyHint}`
       : ' Read ALL messages first. DO ALL JOBS before replying. After ALL WORK is done, send required replies.';
 
     if (hasMcp) {

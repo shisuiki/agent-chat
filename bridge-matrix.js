@@ -534,10 +534,103 @@ function agentUserId(name) {
   return makeUserId(`${AGENT_PREFIX}${name}`);
 }
 
+// ── Human Matrix identity ─────────────────────────────────────────────
+// Backend/agent-chat names humans by localpart only (`alice`), so the server
+// half of an MXID is lost on the way in. Composing it back with our own server
+// name invented accounts for federated humans (`@bob:<us>` instead of
+// `@bob:other.org`) and gave dm_ensure (keyed by full MXID) and the message
+// path (keyed by name) two different DM keys for one person.
+//
+// `state.humanMxids` (lower-cased localpart → MXID) records MXIDs the
+// homeserver actually showed us: event senders, joined-member lists and the
+// user directory — never mention pills, which are user-authored content.
+// Limitation: two humans with the same localpart on different servers share
+// an entry. A local-server MXID is never replaced by a federated one, so a
+// remote `@alice:elsewhere` cannot capture replies meant for our `@alice`.
+function isFullMxid(value) {
+  return typeof value === 'string' && /^@[^:\s]+:\S+$/.test(value.trim());
+}
+
+function mxidLocalpart(mxid) {
+  return mxid.slice(1, mxid.indexOf(':'));
+}
+
+// Humans configured by the operator count as known Matrix users even before
+// the bridge has seen them.
+const CONFIGURED_HUMAN_MXIDS = [
+  ...[...MATRIX_GREETING_MXIDS].map(v => (isFullMxid(v) ? v.trim() : makeUserId(v.trim()))),
+  ...MATRIX_OPERATOR_MXIDS,
+  ...MATRIX_TRUSTED_INVITER_MXIDS,
+].filter(isFullMxid);
+
+function rememberHumanMxid(userId) {
+  if (!isFullMxid(userId) || isAgentUser(userId)) return false;
+  const mxid = userId.trim();
+  const key = mxidLocalpart(mxid).toLowerCase();
+  if (!key || key === BOT_USERNAME.toLowerCase()) return false;
+  if (!state.humanMxids) state.humanMxids = {};
+  const previous = state.humanMxids[key];
+  if (previous === mxid) return false;
+  const isLocal = (id) => id.slice(id.indexOf(':') + 1).toLowerCase() === MATRIX_SERVER_NAME.toLowerCase();
+  if (previous && isLocal(previous) && !isLocal(mxid)) return false; // local account wins
+  state.humanMxids[key] = mxid;
+  try {
+    saveState();
+  } catch {
+    // saveState already logged; keep the in-memory value for this process.
+  }
+  return true;
+}
+
+/** The real MXID for a human name: explicit MXID, observed, or configured. Null if unknown. */
+function resolveHumanMxid(name) {
+  if (typeof name !== 'string') return null;
+  const raw = name.trim();
+  if (!raw) return null;
+  if (isFullMxid(raw)) return raw;
+  const key = raw.toLowerCase();
+  const observed = state.humanMxids?.[key];
+  if (observed) return observed;
+  return CONFIGURED_HUMAN_MXIDS.find(mxid => mxidLocalpart(mxid).toLowerCase() === key) || null;
+}
+
+/**
+ * Has this human ever been on Matrix as far as the bridge can tell (observed
+ * MXID, operator-configured MXID, or greeted from the user directory)?
+ * Only such humans may get a NEW DM room from the message path; web/CLI
+ * humans such as the dashboard's `operator` never do.
+ */
+function isKnownMatrixHuman(name) {
+  if (typeof name !== 'string' || !name.trim()) return false;
+  const raw = name.trim();
+  const lower = raw.toLowerCase();
+  if (isFullMxid(raw)) {
+    if (CONFIGURED_HUMAN_MXIDS.some(mxid => mxid.toLowerCase() === lower)) return true;
+    return Object.values(state.humanMxids || {}).some(mxid => String(mxid).toLowerCase() === lower);
+  }
+  if (resolveHumanMxid(raw)) return true;
+  return (state.greetedHumans || []).some(greeted => String(greeted).toLowerCase() === lower);
+}
+
 function humanUserId(name) {
-  // Accept full MXID (federated users) or localpart (legacy)
-  if (typeof name === 'string' && name.startsWith('@') && name.includes(':')) return name;
-  return makeUserId(name);
+  // Full MXID as given; otherwise the MXID we have seen/configured for this
+  // name; only a never-seen name is composed with our own server name.
+  return resolveHumanMxid(name) || makeUserId(name);
+}
+
+/**
+ * Human half of a `dm:<agent>:<human>` key, the same for every path (message,
+ * dm_ensure, !dm, inbound adoption): resolve to the real MXID when known, then
+ * local users → lower-cased localpart, federated users → lower-cased full MXID.
+ */
+function humanPairKey(name) {
+  const raw = typeof name === 'string' ? name.trim() : '';
+  if (!raw) return '';
+  const mxid = resolveHumanMxid(raw);
+  if (!mxid) return raw.toLowerCase();
+  const homeserver = mxid.slice(mxid.indexOf(':') + 1);
+  if (homeserver.toLowerCase() !== MATRIX_SERVER_NAME.toLowerCase()) return mxid.toLowerCase();
+  return mxidLocalpart(mxid).toLowerCase();
 }
 
 /** DM key: federated users key by full MXID, local users by localpart. */
@@ -1479,6 +1572,7 @@ export class MatrixBridge {
     this.recentMatrixEvents = new Map(); // event_id -> { ts, msgId }
     this.blockedAlertRooms = new Map(); // agent -> Set(roomId)
     this._dmKeyLocks = new Map(); // canonical DM key -> tail of the per-key promise chain
+    this.messageRoutes = new Map(); // agent-chat msg id -> { from, to, group, sourceRoom, senderMxid }
     this.startupTs = Date.now();
     this.commands = null;
     // Warning storm protection — delegated to NotificationRouter
@@ -1965,7 +2059,12 @@ export class MatrixBridge {
       });
       const data = await res.json();
       for (const user of data.results || []) {
-        if (user?.user_id) candidates.set(user.user_id, user);
+        if (!user?.user_id) continue;
+        candidates.set(user.user_id, user);
+        const localpart = isFullMxid(user.user_id) ? mxidLocalpart(user.user_id) : '';
+        if (localpart && !localpart.startsWith('_') && !SKIP_USERS.has(localpart)) {
+          rememberHumanMxid(user.user_id); // directory entries are server-attested
+        }
       }
     } catch (e) {
       console.error('Failed to discover humans:', e.message);
@@ -2183,6 +2282,10 @@ export class MatrixBridge {
       }
     }
 
+    // The homeserver just attested the sender's MXID — remember it so replies,
+    // invites and DM keys use the real account rather than a composed one.
+    rememberHumanMxid(senderId);
+
     // Check if this is a DM room (bot-DM or agent-DM)
     let targetAgent = null;
     let isBotDm = false;
@@ -2191,6 +2294,7 @@ export class MatrixBridge {
       const nonBot = members.filter(m => m !== this.botUserId);
       const agentMembers = nonBot.filter(m => isAgentUser(m));
       const humanMembers = nonBot.filter(m => !isAgentUser(m));
+      for (const member of humanMembers) rememberHumanMxid(member);
 
       if (agentMembers.length === 1 && humanMembers.length >= 1 && !isAgentUser(senderId)) {
         // 1 agent + 1-2 humans + bot → agent DM
@@ -2225,29 +2329,14 @@ export class MatrixBridge {
       return;
     }
 
+    // Routing order: bot-DM, then a room mapped to a group is ALWAYS a group
+    // (even with a single agent joined), and only then the "one agent + human(s)"
+    // DM heuristic. Classifying a single-agent group as a DM made the agent reply
+    // with send_message(to=human), and the bridge then opened a new DM room.
     if (isBotDm) {
       // Non-command text in bot DM
       await this.commands.handle(roomId, senderId, body, {});
       if (eventId) this.rememberMatrixEvent(eventId);
-    } else if (targetAgent) {
-      // DM to agent
-      console.log(`Matrix DM: ${humanName} → ${targetAgent}: ${body.slice(0, 80)}`);
-      const result = await this.submitHumanMessage(roomId, {
-        from: humanName,
-        to: targetAgent,
-        type: 'human',
-        summary: body,
-        full: '',
-        mentions: [],
-        reply_to: replyTo,
-        source: 'matrix',
-        source_room: roomId,
-        source_event_id: eventId,
-        target_type: 'agent',
-        sender_mxid: senderId,
-        trust_level: MATRIX_OPERATOR_MXIDS.has(senderId) ? 'operator' : 'external',
-      });
-      if (eventId && result?.id) this.rememberMatrixEvent(eventId, result.id);
     } else if (groupName) {
       // Group message from human
       console.log(`Matrix group: ${humanName} → ${groupName}: ${body.slice(0, 80)}`);
@@ -2272,6 +2361,33 @@ export class MatrixBridge {
         trust_level: MATRIX_OPERATOR_MXIDS.has(senderId) ? 'operator' : 'external',
       });
       if (eventId && result?.id) this.rememberMatrixEvent(eventId, result.id);
+      if (result?.id) {
+        this.rememberMessageRoute(result.id, { from: humanName, to: null, group: groupName, sourceRoom: roomId, senderMxid: senderId });
+      }
+    } else if (targetAgent) {
+      // DM to agent. Record this room for the pair BEFORE submitting, so the
+      // agent's reply (which may arrive immediately) goes back here.
+      await this.noteInboundHumanDm(roomId, targetAgent, senderId);
+      console.log(`Matrix DM: ${humanName} → ${targetAgent}: ${body.slice(0, 80)}`);
+      const result = await this.submitHumanMessage(roomId, {
+        from: humanName,
+        to: targetAgent,
+        type: 'human',
+        summary: body,
+        full: '',
+        mentions: [],
+        reply_to: replyTo,
+        source: 'matrix',
+        source_room: roomId,
+        source_event_id: eventId,
+        target_type: 'agent',
+        sender_mxid: senderId,
+        trust_level: MATRIX_OPERATOR_MXIDS.has(senderId) ? 'operator' : 'external',
+      });
+      if (eventId && result?.id) this.rememberMatrixEvent(eventId, result.id);
+      if (result?.id) {
+        this.rememberMessageRoute(result.id, { from: humanName, to: targetAgent, group: null, sourceRoom: roomId, senderMxid: senderId });
+      }
     }
     // else: unknown room, ignore
   }
@@ -2368,6 +2484,10 @@ export class MatrixBridge {
         return;
       }
 
+      if (membership === 'join' && targetUserId && targetUserId !== this.botUserId) {
+        rememberHumanMxid(targetUserId); // no-op for agent accounts
+      }
+
       const groupName = groupForRoom(roomId);
       if (!groupName) return;
       // Skip membership events for rooms we just created (prevents echo loop)
@@ -2407,10 +2527,12 @@ export class MatrixBridge {
         }
         saveState();
       }
-      // Migrate DM room mappings
+      // Migrate DM room mappings (every key pointing at the room, incl. last-used rooms)
       if (!state.dmRooms) state.dmRooms = {};
+      let dmMigrated = false;
       for (const [key, mappedRoomId] of Object.entries(state.dmRooms)) {
         if (mappedRoomId === roomId) {
+          dmMigrated = true;
           if (replacementRoom) {
             state.dmRooms[key] = replacementRoom;
             this.dmRooms.set(key, replacementRoom);
@@ -2420,14 +2542,26 @@ export class MatrixBridge {
             this.dmRooms.delete(key);
             console.log(`Room ${roomId} tombstoned, unmapped DM "${key}"`);
           }
-          // Migrate room avatar mapping
-          if (state.roomAvatars?.[roomId]) {
-            if (replacementRoom) state.roomAvatars[replacementRoom] = state.roomAvatars[roomId];
-            delete state.roomAvatars[roomId];
-          }
-          saveState();
-          break;
         }
+      }
+      for (const [key, lastRoomId] of Object.entries(state.dmLastRooms || {})) {
+        if (lastRoomId !== roomId) continue;
+        dmMigrated = true;
+        if (replacementRoom) state.dmLastRooms[key] = replacementRoom;
+        else delete state.dmLastRooms[key];
+      }
+      if (state.adoptedDmRooms?.[roomId]) {
+        dmMigrated = true;
+        if (replacementRoom) state.adoptedDmRooms[replacementRoom] = state.adoptedDmRooms[roomId];
+        delete state.adoptedDmRooms[roomId];
+      }
+      if (dmMigrated) {
+        // Migrate room avatar mapping
+        if (state.roomAvatars?.[roomId]) {
+          if (replacementRoom) state.roomAvatars[replacementRoom] = state.roomAvatars[roomId];
+          delete state.roomAvatars[roomId];
+        }
+        saveState();
       }
     }
   }
@@ -3178,6 +3312,11 @@ export class MatrixBridge {
         console.log(`Skipping Matrix DM bridge for system message ${msg.id}`);
         return;
       }
+      if (!this.isKnownAgentName(msg.to)) {
+        await this.bridgeAgentToHumanDm(canonicalAgentName, senderToken, msg, plain, html);
+        return;
+      }
+      // agent↔agent mirror room
       const roomId = await this.ensureDmRoom(agentName, msg.to);
       if (roomId) {
         await this.sendAsAgent(senderToken, roomId, plain, html, msg.id);
@@ -3189,6 +3328,42 @@ export class MatrixBridge {
         this.postWarning(`${reason}: ${agentName} -> ${msg.to}. Message ${msg.id} not bridged.`);
       }
     }
+  }
+
+  async bridgeAgentToHumanDm(agentName, senderToken, msg, plain, html) {
+    const { rooms, pair, reason } = await this.resolveOutboundHumanDmRooms(agentName, msg.to, msg);
+    const humanUser = pair ? humanUserId(pair.humanName) : null;
+    let skippedLeft = 0;
+    for (const { roomId, source } of rooms) {
+      if (source !== 'created') {
+        // Never pull a human back in: a DM they left/rejected is skipped, not re-invited.
+        const membership = await this._humanMembership(roomId, humanUser);
+        if (membership === 'leave' || membership === 'ban') {
+          skippedLeft += 1;
+          continue;
+        }
+      }
+      const eventId = await this.sendAsAgent(senderToken, roomId, plain, html, msg.id);
+      if (!eventId) continue; // send refused (already warned) — try the next known room
+      await this.sendAttachmentsForMessage(senderToken, roomId, msg);
+      this.rememberMessageRoute(msg.id, { from: agentName, to: msg.to, group: null, sourceRoom: roomId });
+      console.log(`→ Matrix DM ${agentName} → ${msg.to} (${source}): ${String(msg.summary || '').slice(0, 60)}`);
+      return;
+    }
+    if (skippedLeft > 0) {
+      console.warn(`${msg.to} left the DM with ${agentName}; not re-inviting (${msg.id}). Use !dm ${agentName} to reopen.`);
+      this.postWarning(`DM room unavailable: ${msg.to} left the DM with ${agentName}; not re-inviting. Message ${msg.id} not bridged (!dm ${agentName} reopens it).`);
+      return;
+    }
+    if (rooms.length > 0) return; // every existing room refused the send; sendAsAgent already warned
+    if (reason === 'not_matrix_user') {
+      console.warn(`No Matrix room for ${agentName} -> ${msg.to}: not a known Matrix user, not creating one (${msg.id})`);
+      this.postWarning(`DM room unavailable: ${msg.to} is not a known Matrix user (${agentName} -> ${msg.to}). Message ${msg.id} not bridged.`);
+      return;
+    }
+    const failure = `DM room unavailable or invite failed`;
+    console.warn(`${failure}: ${agentName} -> ${msg.to} (${msg.id})`);
+    this.postWarning(`${failure}: ${agentName} -> ${msg.to}. Message ${msg.id} not bridged.`);
   }
 
   /**
@@ -3206,9 +3381,19 @@ export class MatrixBridge {
     };
     const pair = this.resolveDmPair(agentName, humanName, { forceAgentName: agentName });
     if (!pair || pair.kind !== 'human') return missing;
+    // An explicit request may create a room when it names a real MXID (dm_ensure
+    // humanId, !dm sender) or a human known to be on Matrix — never by guessing
+    // `@<name>:<our server>` for someone who has never used Matrix.
+    const allowCreate = isFullMxid(pair.humanName) || isKnownMatrixHuman(pair.humanName);
     return this._withDmKeyLock(pair.key, async () => {
-      const { roomId, created } = await this._ensureDmRoomLocked(pair);
-      if (!roomId) return missing;
+      const { roomId, created } = await this._ensureDmRoomLocked(pair, { allowCreate });
+      if (!roomId) {
+        if (!allowCreate) {
+          console.warn(`DM not created for ${pair.agentName} ↔ ${pair.humanName}: not a known Matrix user (pass a full MXID)`);
+          return { ...missing, invite: { ok: false, error: 'not_a_known_matrix_user' } };
+        }
+        return missing;
+      }
       if (created) {
         return {
           ok: true,
@@ -3217,7 +3402,7 @@ export class MatrixBridge {
           invite: { ok: true, alreadyJoined: false, invited: true, via: 'createRoom' },
         };
       }
-      const invite = await this._inviteHumanToDm(roomId, pair.humanName, { agentName: pair.agentName });
+      const invite = await this._inviteHumanToDm(roomId, pair.humanMxid || pair.humanName, { agentName: pair.agentName });
       if (invite.ok && invite.alreadyJoined) {
         return { ok: true, roomId, humanStatus: 'joined', invite };
       }
@@ -3235,7 +3420,147 @@ export class MatrixBridge {
   async findExistingHumanDmRoom(agentName, humanName) {
     const pair = this.resolveDmPair(agentName, humanName, { forceAgentName: agentName });
     if (!pair || pair.kind !== 'human') return null;
-    return this._withDmKeyLock(pair.key, () => this._findExistingDmRoom(pair, { upgradeLegacy: false }));
+    return this._withDmKeyLock(pair.key, async () => (
+      this._lastHumanDmRoom(pair.key) || this._findExistingDmRoom(pair, { upgradeLegacy: false })
+    ));
+  }
+
+  /** Room the human last wrote to this agent from (classified as a DM). */
+  _lastHumanDmRoom(key) {
+    const rooms = state.dmLastRooms || {};
+    if (rooms[key]) return rooms[key];
+    const altKey = findCaseInsensitiveKey(rooms, key);
+    return altKey ? rooms[altKey] : null;
+  }
+
+  /**
+   * Remember where a message lives so a later reply_to can be routed back to
+   * the room it came from without a backend round trip. Capped, in-memory.
+   */
+  rememberMessageRoute(messageId, route) {
+    if (!messageId || !route) return;
+    this.messageRoutes.set(messageId, route);
+    if (this.messageRoutes.size > 2000) {
+      const oldest = this.messageRoutes.keys().next().value;
+      this.messageRoutes.delete(oldest);
+    }
+  }
+
+  /**
+   * A reply_to is routing context, not authority: its source room is reused
+   * for an agent→human DM only when that message was itself a direct message
+   * between this agent and this human, and the room is not a group room (a
+   * private reply never lands in a group).
+   */
+  directReplyRoomFor(record, pair) {
+    if (!record || record.group) return null;
+    const room = typeof record.sourceRoom === 'string' ? record.sourceRoom.trim() : '';
+    if (!room || groupForRoom(room)) return null;
+    const fromAgent = this.sameName(record.from, pair.agentName);
+    const toAgent = this.sameName(record.to, pair.agentName);
+    if (fromAgent === toAgent) return null;
+    const humanSide = fromAgent ? record.to : (record.senderMxid || record.from);
+    return humanPairKey(humanSide) === pair.humanKey ? room : null;
+  }
+
+  async lookupDirectReplyRoom(messageId, pair) {
+    const id = typeof messageId === 'string' ? messageId.trim() : '';
+    if (!id) return null;
+    let record = this.messageRoutes.get(id) || null;
+    if (!record) {
+      try {
+        const msg = await this.callBackendApi('GET', `/api/messages/${encodeURIComponent(id)}`, null, 'context=dm-reply-room');
+        if (msg && !msg.error) {
+          record = {
+            from: msg.from || null,
+            to: msg.to || null,
+            group: msg.group || null,
+            sourceRoom: msg.sourceRoom || msg.source_room || null,
+            senderMxid: msg.senderMxid || msg.sender_mxid || msg.fromId || null,
+          };
+        }
+      } catch (e) {
+        console.warn(`reply_to room lookup failed for ${id}: ${e.message}`);
+        return null;
+      }
+    }
+    return this.directReplyRoomFor(record, pair);
+  }
+
+  /** Membership of `userId` in `roomId`: join/invite/leave/ban, 'none' (never), or 'unknown'. */
+  async _humanMembership(roomId, userId) {
+    if (!this.botClient?.getRoomStateEvent || !userId) return 'unknown';
+    try {
+      const content = await this.botClient.getRoomStateEvent(roomId, 'm.room.member', userId);
+      return (typeof content?.membership === 'string' && content.membership) || 'unknown';
+    } catch (e) {
+      if (e?.errcode === 'M_NOT_FOUND' || e?.statusCode === 404 || /M_NOT_FOUND/.test(String(e?.message || e?.body?.errcode || ''))) {
+        return 'none';
+      }
+      return 'unknown';
+    }
+  }
+
+  /**
+   * Rooms an agent→human DM may go to, in order:
+   *   1. reply_to  — the room the replied-to direct message came from
+   *   2. last_used — the room this human last wrote to this agent from
+   *   3. dm_room   — the pair's existing `dmRooms` entry
+   * A new room is created only when the pair has no room at all AND the human
+   * is a known Matrix user. A room the human left still counts as "a room", so
+   * leaving never triggers a replacement (the sender skips it, see
+   * bridgeAgentToHumanDm). Returns { rooms: [{ roomId, source }], pair, reason }.
+   */
+  async resolveOutboundHumanDmRooms(agentName, humanName, msg = null) {
+    const pair = this.resolveDmPair(agentName, humanName, { forceAgentName: agentName });
+    if (!pair || pair.kind !== 'human') return { rooms: [], reason: 'invalid_pair' };
+    const replyRoom = msg?.reply_to ? await this.lookupDirectReplyRoom(msg.reply_to, pair) : null;
+    return this._withDmKeyLock(pair.key, async () => {
+      const rooms = [];
+      const consider = (roomId, source) => {
+        if (!roomId || groupForRoom(roomId) || rooms.some(c => c.roomId === roomId)) return;
+        rooms.push({ roomId, source });
+      };
+      consider(replyRoom, 'reply_to');
+      consider(this._lastHumanDmRoom(pair.key), 'last_used');
+      consider(await this._findExistingDmRoom(pair), 'dm_room');
+      if (rooms.length > 0) return { rooms, pair };
+      if (!isKnownMatrixHuman(pair.humanName)) return { rooms, pair, reason: 'not_matrix_user' };
+      const created = await this._createDmRoom(pair);
+      return created
+        ? { rooms: [{ roomId: created, source: 'created' }], pair }
+        : { rooms, pair, reason: 'create_failed' };
+    });
+  }
+
+  /**
+   * A human wrote to an agent in a room classified as a DM. Remember it as the
+   * pair's last-used room, and adopt it as the pair's DM if the pair has none
+   * yet (e.g. a DM the human created in their client) — so the agent's reply
+   * goes back there instead of into a newly created "DM: agent" room.
+   */
+  async noteInboundHumanDm(roomId, agentName, senderMxid) {
+    const pair = this.resolveDmPair(agentName, senderMxid, { forceAgentName: agentName });
+    if (!pair || pair.kind !== 'human' || !roomId) return;
+    await this._withDmKeyLock(pair.key, async () => {
+      let changed = false;
+      if (!state.dmLastRooms) state.dmLastRooms = {};
+      if (state.dmLastRooms[pair.key] !== roomId) {
+        state.dmLastRooms[pair.key] = roomId;
+        changed = true;
+      }
+      const existing = await this._findExistingDmRoom(pair, { upgradeLegacy: false });
+      if (!existing) {
+        if (!state.dmRooms) state.dmRooms = {};
+        state.dmRooms[pair.key] = roomId;
+        this.dmRooms.set(pair.key, roomId);
+        if (!state.adoptedDmRooms) state.adoptedDmRooms = {};
+        state.adoptedDmRooms[roomId] = { key: pair.key, adoptedAt: Date.now() };
+        changed = true;
+        console.log(`Adopted Matrix room ${roomId} as the DM for ${pair.key}`);
+      }
+      if (changed) saveState();
+    });
   }
 
   /**
@@ -3263,11 +3588,14 @@ export class MatrixBridge {
     const otherName = agentName === resolvedFromName ? resolvedToName : resolvedFromName;
     const otherIsAgent = agentName === resolvedFromName ? toIsAgent : fromIsAgent;
     if (fromIsAgent !== toIsAgent) {
+      const humanKey = humanPairKey(otherName);
       return {
         kind: 'human',
-        key: `dm:${agentName}:${humanDmKey(otherName)}`,
+        key: `dm:${agentName}:${humanKey}`,
         agentName,
         humanName: otherName,
+        humanKey,
+        humanMxid: resolveHumanMxid(otherName),
         otherName,
         otherIsAgent: false,
         resolvedFromName,
@@ -3295,7 +3623,9 @@ export class MatrixBridge {
     const legacyKey = [pair.resolvedFromName, pair.resolvedToName].sort().join(':');
     const altKey = `${pair.resolvedFromName}:${pair.resolvedToName}`;
     const oldDmKey = pair.kind === 'human' ? `dm:${pair.agentName}` : null; // pre-5.8.4: dm:agentName
-    for (const k of [key, oldDmKey, legacyKey, altKey].filter(Boolean)) {
+    // Keys written before human names were case-normalized (e.g. dm:budget:Alice).
+    const caseInsensitiveKey = findCaseInsensitiveKey(state.dmRooms || {}, key);
+    for (const k of [key, caseInsensitiveKey, oldDmKey, legacyKey, altKey].filter(Boolean)) {
       if (!state.dmRooms?.[k]) continue;
       // Guard: don't alias an agent↔agent room as a human DM room
       if (pair.kind === 'human' && !k.startsWith('dm:')) {
@@ -3311,8 +3641,9 @@ export class MatrixBridge {
         state.dmRooms[key] = roomId;
         saveState();
       }
-      // Ensure room name/members are correct (handles legacy SPY rooms) — once per session
-      if (pair.kind === 'human' && upgradeLegacy && !this.upgradedDmRooms.has(roomId)) {
+      // Ensure room name/members are correct (handles legacy SPY rooms) — once per session.
+      // Rooms the human created themselves (adopted) are left exactly as they are.
+      if (pair.kind === 'human' && upgradeLegacy && !state.adoptedDmRooms?.[roomId] && !this.upgradedDmRooms.has(roomId)) {
         this.upgradedDmRooms.add(roomId);
         await this._upgradeLegacyDmRoom(roomId, pair.agentName, pair.humanName);
       }

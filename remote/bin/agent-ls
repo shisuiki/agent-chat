@@ -274,6 +274,7 @@ sort "$AGENTS_FILE" | while IFS=' ' read -r name status; do
     path_val=$(python3 -c "import json; print(json.load(open('$DATA_DIR/$name/meta.json')).get('path','-'))" 2>/dev/null || echo "-")
   fi
 
+  env_names=$(python3 -c 'import json, sys; print(",".join(sorted(json.load(open(sys.argv[1])).get("env", {}))))' "$DATA_DIR/$name/meta.json" 2>/dev/null || true)
   # Color: active=default, idle=yellow, down=dimmed
   if [ "$status" = "down" ]; then
     printf "\033[2m%-20s %-8s %-8s %-10s %-20s %-10s %-5s %-10s %s\033[0m\n" "$name" "$status" "$type" "$transport" "$model" "$reg" "$mcp" "$resume" "$path_val"
@@ -282,4 +283,5 @@ sort "$AGENTS_FILE" | while IFS=' ' read -r name status; do
   else
     printf "%-20s %-8s %-8s %-10s %-20s %-10s %-5s %-10s %s\n" "$name" "$status" "$type" "$transport" "$model" "$reg" "$mcp" "$resume" "$path_val"
   fi
+  if [ -n "$env_names" ]; then printf '  env: %s\n' "$env_names"; fi
 done

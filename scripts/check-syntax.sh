@@ -15,6 +15,11 @@ while IFS= read -r file; do
 done < <(git ls-files '*.js' | sort)
 echo "[OK] JavaScript syntax: $js_count file(s)"
 
+echo "Checking Python syntax..."
+while IFS= read -r file; do
+  python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), filename=sys.argv[1])' "$file"
+done < <(git ls-files '*.py' | sort)
+
 echo "Checking shell syntax..."
 while IFS= read -r file; do
   [ -n "$file" ] || continue

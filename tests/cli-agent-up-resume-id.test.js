@@ -31,6 +31,7 @@ function setupSandbox() {
   mkdirSync(path.join(homeDir, '.codex', 'sessions'), { recursive: true });
   mkdirSync(fakeBin, { recursive: true });
   mkdirSync(cliBinDir, { recursive: true });
+  symlinkSync(path.join(REPO_ROOT, 'lib'), path.join(cliRoot, 'lib'));
   mkdirSync(workdir, { recursive: true });
   copyFileSync(path.join(REPO_ROOT, 'bin', 'agentchat'), path.join(cliBinDir, 'agentchat'));
   copyFileSync(path.join(REPO_ROOT, 'bin', 'agent-up'), path.join(cliBinDir, 'agent-up'));
@@ -156,6 +157,7 @@ esac
       AGENT_CHAT_API: 'http://agent-chat.test',
       AGENT_SCOPE_ENABLE: '0',
       HOME: homeDir,
+      CODEX_HOME: path.join(homeDir, '.codex'),
       FAKE_TMUX_LOG: tmuxLog,
     },
   };
@@ -277,6 +279,7 @@ describe('agentchat up --resume-id', () => {
       'newbie',
       workdir,
       'codex',
+      '--env', "TEST_LITERAL=x='$(false) value",
       '--resume-id',
       sessionId,
     ], env);
@@ -288,6 +291,9 @@ describe('agentchat up --resume-id', () => {
     expect(readFileSync(path.join(agentDir, 'tmp', 'launch-codex.sh'), 'utf-8')).toContain(`exec codex resume ${sessionId}`);
     expect(readFileSync(tmuxLog, 'utf-8')).toContain('launch-codex.sh');
     expect(out).toContain(`Resuming codex session: ${sessionId}`);
+    const value = execFileSync('bash', ['-c', 'source "$1"; printf %s "$TEST_LITERAL"', 'bash', path.join(agentDir, 'launch-env.sh')], { encoding: 'utf8' });
+    expect(value).toBe("x='$(false) value");
+    expect(out).not.toContain(value);
   });
 
   test('claude resume validation accepts sanitized project directory names', () => {

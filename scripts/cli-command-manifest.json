@@ -24,7 +24,7 @@
       "helpAssertions": [
         {
           "command": "up",
-          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity", "--model", "--extra-args", "--transport", "app-server (codex only)"]
+          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity", "--model", "--extra-args", "--env KEY=VALUE", "--transport", "app-server (codex only)", "supervised on Linux"]
         },
         {
           "command": "register-tmux",
@@ -44,7 +44,7 @@
         },
         {
           "command": "down",
-          "mustContain": ["Stops a tmux session on the current runtime host only.", "backend is used for name resolution", "control socket"]
+          "mustContain": ["Stops a tmux session on the current runtime host only.", "backend is used for name resolution", "control socket", "disables Linux host recovery"]
         }
       ]
     },
@@ -73,7 +73,7 @@
       "helpAssertions": [
         {
           "command": "up",
-          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity", "--model", "--extra-args"]
+          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity", "--model", "--extra-args", "--env KEY=VALUE"]
         },
         {
           "command": "register-tmux",

@@ -57,6 +57,11 @@ for i in $(seq 1 30); do
   sleep 1
 done
 
+# The backend restores Codex hosts, including an agent named "agentchat".
+if [ -f "$META_FILE" ] && python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("transport") != "app-server")' "$META_FILE"; then
+  exit 0
+fi
+
 # Check if agentchat tmux session already exists
 if tmux has-session -t agentchat 2>/dev/null; then
   echo "agentchat tmux session already exists, skipping"

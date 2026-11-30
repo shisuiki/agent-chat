@@ -18,7 +18,10 @@ function record(entry) {
   appendFileSync(logFile, `${JSON.stringify({ ts: Date.now(), pid: process.pid, ...entry })}\n`);
 }
 
-record({ dir: 'spawn', argv: process.argv.slice(2), cwd: process.cwd() });
+const expectedEnv = JSON.parse(process.env.FAKE_EXPECT_ENV || '{}');
+const envMatches = Object.entries(expectedEnv).every(([key, value]) => process.env[key] === value);
+record({ dir: 'spawn', argv: process.argv.slice(2), cwd: process.cwd(), envMatches });
+if (expectedEnv.HTTPS_PROXY) process.stderr.write(`proxy diagnostic: ${process.env.HTTPS_PROXY}\n`);
 if (process.env.FAKE_FAIL_START === '1') {
   process.stderr.write('fake app-server: configured to fail at start\n');
   process.exit(1);

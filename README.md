@@ -324,7 +324,7 @@ tmux is the default transport. A Codex agent can instead run without a pane:
 agentchat up budget "$HOME/work/budget" codex --transport app-server [--model <m>] [--extra-args "-c key=value"]
 ```
 
-This starts a detached per-agent host (`scripts/agent-host.js`) that spawns `codex app-server`,
+This starts a per-agent host (`scripts/agent-host.js`) that spawns `codex app-server`,
 resumes the agent's thread (the id in `data/agents/<name>/resume-id`, or starts and saves a new
 one), and turns every push notification into a real turn (`turn/start`; queued while a turn runs;
 `urgent` uses `turn/steer`). Settings match the tmux launch: workdir as cwd, `--yolo`
@@ -344,7 +344,12 @@ overrides, so the agent still reads and replies through the agent-chat MCP tools
   signals for these agents.
 - The host restarts a crashed `codex app-server` with backoff (`AGENT_HOST_RESTART_BACKOFF_MS`) and
   resumes the thread; after `AGENT_HOST_MAX_FAILURES` (default 5) consecutive failures it exits
-  with status 3 and marks the agent offline.
+  with status 3 and reports the offline transition. On Linux a watcher restarts the host with
+  exponential backoff from 1 to 30 seconds. The existing system service `agent-chat-v2.service`
+  restores enabled hosts at startup. On macOS the host runs detached.
+- Repeat `--env KEY=VALUE` to save environment overrides for this agent. They live in its
+  mode-0600 `meta.json` and apply on subsequent launches and restarts. `agentchat ls --all`
+  shows the configured variable names. Set `CODEX_HOME` to select the agent's login and rollouts.
 
 Taking over the conversation in a terminal (never run both at once on the same thread):
 

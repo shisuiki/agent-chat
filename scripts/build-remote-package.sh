@@ -77,6 +77,7 @@ MANAGED_SPECS=(
   "bin/agent-update:bin/agent-update"
   "bin/self-time-reminder:bin/self-time-reminder"
   "bin/verify-remote:bin/verify-remote"
+  "lib/agent-launch.py:lib/agent-launch.py"
   "lib/blocked-patterns.js:lib/blocked-patterns.js"
   "lib/eventsource-mini.js:lib/eventsource-mini.js"
   "lib/pane-activity.js:lib/pane-activity.js"

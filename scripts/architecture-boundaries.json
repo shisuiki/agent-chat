@@ -5,6 +5,7 @@
       "include": [
         "lib/agent-state-dir.js",
         "lib/agent-state.js",
+        "scripts/agent-host.js",
         "lib/codex-agent-host.js",
         "lib/codex-app-server-client.js",
         "lib/mcp-server-core.js",

@@ -155,6 +155,33 @@ If any of the three fails, treat relay shutdown as incomplete.
 
 Run `agentchat down <agent>` on the agent's host. For tmux agents, check the session has closed and inspect the archived pane output or resume hint. For Codex app-server agents, the command checks the control socket, refuses a busy turn and prints the saved thread ID on shutdown. Use `agentchat ls` and the backend agent detail to verify the resulting offline state.
 
+### Codex host recovery and per-agent environment
+
+On a full Linux installation, the backend restores enabled local app-server hosts when
+`agent-chat-v2.service` starts. The watcher retries crashed hosts with backoff and resumes
+the saved thread. An accepted `agentchat down` disables recovery, including during backoff.
+A later `agentchat up` enables it again. Existing app-server records use their last up/down
+timestamps until the next explicit launch or stop. The macOS checkout runs hosts detached.
+
+For an agent with a separate login and a local HTTP/SOCKS proxy, stop the agent, then run
+the following in Bash. Supply its existing working directory and resume ID as usual.
+
+```bash
+proxy_args=()
+for key in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+  proxy_args+=(--env "$key=http://127.0.0.1:7890")
+done
+for key in ALL_PROXY all_proxy; do
+  proxy_args+=(--env "$key=socks5://127.0.0.1:7890")
+done
+agentchat up budget --transport app-server --env CODEX_HOME="$HOME/.codex-budget" "${proxy_args[@]}"
+agentchat ls --all
+```
+
+The launch environment is saved in the agent's private `meta.json`. Repeating a key replaces its
+value. Rollout lookup and project trust use that agent's `CODEX_HOME`. Set the same `CODEX_HOME`
+in your terminal before using a printed `codex resume` command.
+
 ## 7) Debt Hygiene Commands
 
 ### Full one-shot audit

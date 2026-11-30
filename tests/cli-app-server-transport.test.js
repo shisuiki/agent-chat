@@ -1,4 +1,6 @@
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
+import { once } from 'events';
+import net from 'net';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
@@ -95,10 +97,13 @@ exit 0
   delete env.AGENTCHAT_LAUNCH_MODEL;
   delete env.AGENTCHAT_LAUNCH_EXTRA_ARGS;
   delete env.API_TOKEN;
+  delete env.CODEX_HOME;
   const cli = (args, extraEnv = {}) => execFileAsync(path.join(cliRoot, 'bin', 'agentchat'), args, {
     cwd: tmp, encoding: 'utf-8', env: { ...env, ...extraEnv }, timeout: 60_000,
   });
   cleanups.push(() => {
+    const intent = path.join(runtimeDir, 'data', 'agents', 'hosty', 'host-autostart');
+    if (existsSync(intent)) writeFileSync(intent, '');
     try {
       const pid = Number.parseInt(readFileSync(path.join(stateDir, 'host.pid'), 'utf-8'), 10);
       if (pid > 0) process.kill(pid, 'SIGKILL');
@@ -108,16 +113,46 @@ exit 0
   return { tmp, cli, runtimeDir, homeDir, workdir, stateDir, appServerLog, env };
 }
 
+async function startFixtureBackend(s) {
+  const probe = net.createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address();
+  await new Promise(resolve => probe.close(resolve));
+  const backend = spawn(process.execPath, [path.join(REPO_ROOT, 'backend-v2.js')], {
+    cwd: s.tmp, stdio: 'ignore',
+    env: { ...s.env, API_TOKEN: 'fixture', AGENT_CHAT_BACKEND_PORT: String(port) },
+  });
+  const exited = once(backend, 'exit');
+  try {
+    await waitFor(() => fetch(`http://127.0.0.1:${port}/health`).then(r => r.ok, () => false), 'backend');
+  } catch (error) {
+    backend.kill();
+    await exited;
+    throw error;
+  }
+  return async () => { backend.kill(); await exited; };
+}
+
 afterEach(() => {
   while (cleanups.length) cleanups.pop()();
 });
 
 describe('agentchat up/ls/down --transport app-server', () => {
-  test('starts a detached host instead of tmux, lists it, refuses down while busy, stops it, and resumes later', async () => {
+  test('starts a host instead of tmux, lists it, refuses down while busy, stops it, and resumes later', async () => {
     const s = setupSandbox();
     const threadId = s.env.FAKE_THREAD_ID;
+    const codexHome = path.join(s.tmp, 'separate codex home');
+    mkdirSync(path.join(codexHome, 'sessions'), { recursive: true });
+    const agentEnv = {
+      CODEX_HOME: codexHome, HTTPS_PROXY: 'http://user:private@127.0.0.1:7890',
+      HTTP_PROXY: 'http://127.0.0.1:7890', ALL_PROXY: 'socks5://127.0.0.1:7890',
+    };
+    for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY']) agentEnv[key.toLowerCase()] = agentEnv[key];
+    s.env.FAKE_EXPECT_ENV = JSON.stringify(agentEnv);
+    const envFlags = Object.entries(agentEnv).flatMap(([key, value]) => ['--env', key + '=' + value]);
     const up = await s.cli(['up', 'hosty', s.workdir, 'codex', '--transport', 'app-server', '--model', 'gpt-test',
-      '--extra-args', '-c model_reasoning_effort="low" --search']);
+      '--extra-args', '-c model_reasoning_effort="low" --search', ...envFlags]);
     expect(up.stdout).toContain("Agent 'hosty' (codex, app-server) launched");
     expect(up.stdout).toContain(`Thread: ${threadId}`);
     expect(up.stderr).toContain('ignoring: --search');
@@ -131,6 +166,10 @@ describe('agentchat up/ls/down --transport app-server', () => {
 
     const spawn = readLog(s.appServerLog).find((entry) => entry.dir === 'spawn');
     expect(spawn.cwd).toBe(s.workdir);
+    expect(spawn.envMatches).toBe(true);
+    expect(statSync(path.join(agentData, 'meta.json')).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(path.join(agentData, 'meta.json'))).env).toEqual(agentEnv);
+    expect(up.stdout + up.stderr).not.toContain(agentEnv.HTTPS_PROXY);
     expect(spawn.argv[0]).toBe('app-server');
     expect(spawn.argv).toEqual(expect.arrayContaining([
       'mcp_servers.agent-chat.command="node"',
@@ -145,12 +184,18 @@ describe('agentchat up/ls/down --transport app-server', () => {
     expect(initTurn.params.input[0].text).toContain('Your name is hosty.');
 
     // A real app-server persists the thread as a rollout under ~/.codex/sessions (agent-up validates it on resume).
-    writeFileSync(path.join(s.homeDir, '.codex', 'sessions', `rollout-${threadId}.jsonl`), `${JSON.stringify({ payload: { cwd: s.workdir } })}\nYour name is hosty.\n`);
+    writeFileSync(path.join(codexHome, 'sessions', `rollout-${threadId}.jsonl`), `${JSON.stringify({ payload: { cwd: s.workdir } })}\nYour name is hosty.\n`);
     const again = await s.cli(['up', 'hosty']);
     expect(again.stdout).toContain('already running');
 
     const ls = await s.cli(['ls']);
     expect(ls.stdout).toMatch(/hosty\s+\S+\s+codex\s+app-server/);
+
+    for (const [key, value] of Object.entries(agentEnv)) {
+      expect(ls.stdout).toContain(key);
+      expect(ls.stdout).not.toContain(value);
+      expect(readFileSync(path.join(s.stateDir, 'host.log'), 'utf8')).not.toContain(value);
+    }
 
     // The init turn is still running (FAKE_TURN_MS=60s): down must refuse.
     const busy = await s.cli(['down', 'hosty']).then(() => null, (error) => error);
@@ -172,6 +217,74 @@ describe('agentchat up/ls/down --transport app-server', () => {
     expect(resumed.stdout).toContain(`Thread: ${threadId}`);
     const resumes = readLog(s.appServerLog).filter((entry) => entry.dir === 'in' && entry.method === 'thread/resume');
     expect(resumes.map((entry) => entry.params.threadId)).toEqual([threadId]);
+    expect(readLog(s.appServerLog).filter(row => row.dir === 'spawn').every(row => row.envMatches)).toBe(true);
     await s.cli(['down', 'hosty']);
   }, 90_000);
+  test('the macOS launch path runs detached with the saved environment', async () => {
+    const s = setupSandbox();
+    const env = { OSTYPE: 'darwin', FAKE_TURN_MS: '0', FAKE_EXPECT_ENV: '{"https_proxy":"http://fixture"}' };
+    await s.cli(['up', 'hosty', s.workdir, 'codex', '--transport', 'app-server', '--env', 'https_proxy=http://fixture'], env);
+    const record = path.join(s.runtimeDir, 'data', 'agents', 'hosty');
+    expect(existsSync(path.join(record, 'host-watch.lock'))).toBe(false);
+    expect(existsSync(path.join(record, 'host-autostart'))).toBe(false);
+    expect(readLog(s.appServerLog).find(row => row.dir === 'spawn').envMatches).toBe(true);
+    await s.cli(['down', 'hosty'], env);
+  }, 30_000);
+
+  test.skipIf(process.platform !== 'linux')('restarts a killed host, restores it on backend boot and honors down during backoff', async () => {
+    const s = setupSandbox();
+    const expectedEnv = { HTTPS_PROXY: 'http://fixture-secret@127.0.0.1:7890', CODEX_HOME: path.join(s.tmp, 'codex') };
+    s.env.FAKE_EXPECT_ENV = JSON.stringify(expectedEnv);
+    const flags = Object.entries(expectedEnv).flatMap(([k, v]) => ['--env', k + '=' + v]);
+    const up = await s.cli(['up', 'hosty', s.workdir, 'codex', '--transport', 'app-server', ...flags]);
+    expect(up.stdout).toContain('launched');
+    const thread = s.env.FAKE_THREAD_ID;
+    const socket = path.join(s.stateDir, 'host.sock');
+    const hostLog = path.join(s.stateDir, 'host.log');
+    const status = () => sendHostRequest(socket, { op: 'status' }).catch(() => null);
+    const first = await status();
+    process.kill(first.pid, 'SIGKILL');
+    const second = await waitFor(async () => {
+      const current = await status();
+      return current?.pid !== first.pid && current?.threadId === thread && current;
+    }, 'restarted worker');
+
+    // Simulate loss of all processes at power-off, leaving only persisted agent data.
+    const procStatus = readFileSync(`/proc/${second.pid}/status`, 'utf8');
+    const guardian = Number(procStatus.match(/^PPid:\s+(\d+)/m)[1]);
+    const cmdline = readFileSync(`/proc/${guardian}/cmdline`, 'utf8').split('\0');
+    expect(cmdline).toContain(path.join(s.runtimeDir, 'data', 'agents', 'hosty'));
+    expect(cmdline).toContain('watch');
+    process.kill(guardian, 'SIGKILL');
+    process.kill(-second.pid, 'SIGKILL');
+
+    const stopBackend = await startFixtureBackend(s);
+    try {
+      const third = await waitFor(async () => {
+        const current = await status();
+        return current?.pid !== second.pid && current?.threadId === thread && current;
+      }, 'restored worker');
+      expect(readLog(s.appServerLog).filter(r => r.dir === 'spawn').map(r => r.envMatches)).toEqual([true, true, true]);
+      expect(readLog(s.appServerLog).filter(r => r.method === 'thread/start')).toHaveLength(1);
+      expect(readLog(s.appServerLog).filter(r => r.method === 'thread/resume')).toHaveLength(2);
+      const beforeCrash = statSync(hostLog).size;
+      process.kill(third.pid, 'SIGKILL');
+      await waitFor(() => readFileSync(hostLog, 'utf8').slice(beforeCrash).includes('retry in'), 'backoff');
+      const down = await s.cli(['down', 'hosty']);
+      expect(down.stdout).toContain('Stopping recovery');
+      const intent = path.join(s.runtimeDir, 'data', 'agents', 'hosty', 'host-autostart');
+      expect(readFileSync(intent, 'utf8')).toBe('');
+    } finally {
+      await stopBackend();
+    }
+    const stopAgain = await startFixtureBackend(s);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 1300));
+      expect(await status()).toBeNull();
+      expect(readLog(s.appServerLog).filter(r => r.dir === 'spawn')).toHaveLength(3);
+    } finally {
+      await stopAgain();
+    }
+  }, 45_000);
+
 });

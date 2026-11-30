@@ -783,7 +783,7 @@ codex_session_file_for_id() {
   local sessions_dir="$AGENT_CODEX_HOME/sessions"
   [ -n "$sid" ] || return 1
   [ -d "$sessions_dir" ] || return 1
-  find "$sessions_dir" -type f -name "*${sid}*.jsonl" 2>/dev/null | sort -r | head -1
+  find "$sessions_dir/" -type f -name "*${sid}*.jsonl" 2>/dev/null | sort -r | head -1
 }
 
 is_valid_codex_session_id_for_path() {

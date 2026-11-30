@@ -18,7 +18,7 @@ def valid_environment(values):
     return values
 
 
-def main(mode, meta_file):
+def main(mode, meta_file, *argv):
     path = Path(meta_file)
     meta = json.loads(path.read_text()) if path.exists() else {}
     env = valid_environment(meta.get("env", {}))
@@ -28,6 +28,8 @@ def main(mode, meta_file):
                 key, value = os.fsdecode(entry).split("=", 1)
                 env[key] = value
         print(json.dumps(valid_environment(env)))
+    elif mode == "exec-host":
+        os.execve(argv[0], argv, {**os.environ, **env})
     elif mode == "shell":
         for key, value in env.items():
             print(f"export {key}={shlex.quote(value)}")

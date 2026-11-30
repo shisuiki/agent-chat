@@ -49,7 +49,7 @@ Usage: agent-ls [--all|-a]
 
 Scope:
   Lists tmux sessions on the current runtime host.
-  Codex agents started with --transport app-server are listed while their host runs.
+  Codex agents started with --transport app-server show host presence and the systemd user service state when managed.
   --all also includes down agents from local metadata and the backend registry.
 
 Options:
@@ -185,7 +185,11 @@ done
 while IFS="$(printf '\t')" read -r host_name host_state_dir; do
   [ -n "$host_name" ] || continue
   grep -q "^${host_name} " "$AGENTS_FILE" 2>/dev/null && continue
-  pid_file_alive "$host_state_dir/host.pid" 'agent-host\.js' || continue
+  if ! pid_file_alive "$host_state_dir/host.pid" 'agent-host\.js'; then
+    [ -s "$host_state_dir/host.unit" ] || continue
+    echo "$host_name down" >> "$AGENTS_FILE"
+    continue
+  fi
   active_now=$(awk -F'|' -v n="$host_name" '$1==n {print $2; exit}' "$ACTIVE_MAP_FILE" 2>/dev/null)
   if [ "$active_now" = "1" ]; then
     echo "$host_name active" >> "$AGENTS_FILE"
@@ -282,6 +286,11 @@ sort "$AGENTS_FILE" | while IFS=' ' read -r name status; do
     printf "\033[33m%-20s %-8s %-8s %-10s %-20s %-10s %-5s %-10s %s\033[0m\n" "$name" "$status" "$type" "$transport" "$model" "$reg" "$mcp" "$resume" "$path_val"
   else
     printf "%-20s %-8s %-8s %-10s %-20s %-10s %-5s %-10s %s\n" "$name" "$status" "$type" "$transport" "$model" "$reg" "$mcp" "$resume" "$path_val"
+  fi
+  if [ -n "$host_state_dir" ] && [ -s "$host_state_dir/host.unit" ]; then
+    unit="$(cat "$host_state_dir/host.unit")"
+    unit_state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+    printf '  unit: %s (%s)\n' "$unit" "${unit_state:-unknown}"
   fi
   if [ -n "$env_names" ]; then printf '  env: %s\n' "$env_names"; fi
 done

@@ -344,9 +344,10 @@ overrides, so the agent still reads and replies through the agent-chat MCP tools
   signals for these agents.
 - The host restarts a crashed `codex app-server` with backoff (`AGENT_HOST_RESTART_BACKOFF_MS`) and
   resumes the thread; after `AGENT_HOST_MAX_FAILURES` (default 5) consecutive failures it exits
-  with status 3 and reports the offline transition. On Linux a watcher restarts the host with
-  exponential backoff from 1 to 30 seconds. The existing system service `agent-chat-v2.service`
-  restores enabled hosts at startup. On macOS the host runs detached.
+  with status 3 and reports the offline transition. On Linux with a user systemd manager and linger,
+  each host has its own `agentchat-host@<instance>.service`. It resumes after a crash or reboot
+  and keeps running across backend deployments. If the manager or linger is unavailable, the
+  CLI warns and launches detached. macOS also runs detached.
 - Repeat `--env KEY=VALUE` to save environment overrides for this agent. They live in its
   mode-0600 `meta.json` and apply on subsequent launches and restarts. `agentchat ls --all`
   shows the configured variable names. Set `CODEX_HOME` to select the agent's login and rollouts.

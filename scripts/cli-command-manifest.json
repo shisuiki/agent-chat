@@ -24,7 +24,7 @@
       "helpAssertions": [
         {
           "command": "up",
-          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity", "--model", "--extra-args", "--env KEY=VALUE", "--transport", "app-server (codex only)", "supervised on Linux"]
+          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity", "--model", "--extra-args", "--env KEY=VALUE", "--transport", "app-server (codex only)", "Linux uses a systemd user", "service with linger", "runs detached"]
         },
         {
           "command": "register-tmux",
@@ -40,11 +40,11 @@
         },
         {
           "command": "ls",
-          "mustContain": ["Lists tmux sessions on the current runtime host.", "down agents from local metadata and the backend registry"]
+          "mustContain": ["Lists tmux sessions on the current runtime host.", "down agents from local metadata and the backend registry", "systemd user service state"]
         },
         {
           "command": "down",
-          "mustContain": ["Stops a tmux session on the current runtime host only.", "backend is used for name resolution", "control socket", "disables Linux host recovery"]
+          "mustContain": ["Stops a tmux session on the current runtime host only.", "backend is used for name resolution", "control socket", "disables the systemd user service"]
         }
       ]
     },
@@ -89,7 +89,7 @@
         },
         {
           "command": "ls",
-          "mustContain": ["Lists tmux sessions on the current runtime host.", "down agents from local metadata and the backend registry"]
+          "mustContain": ["Lists tmux sessions on the current runtime host.", "down agents from local metadata and the backend registry", "systemd user service state"]
         },
         {
           "command": "down",

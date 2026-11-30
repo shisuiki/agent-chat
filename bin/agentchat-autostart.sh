@@ -16,7 +16,6 @@ fi
 RUNTIME_DIR="${AGENT_CHAT_RUNTIME_DIR:-$BASE_DIR}"
 AGENT_DIR="$RUNTIME_DIR/data/agents/agentchat"
 RESUME_FILE="$AGENT_DIR/resume-id"
-META_FILE="$AGENT_DIR/meta.json"
 
 resolve_home_dir() {
   if [ -n "${AGENTCHAT_HOME_DIR:-}" ]; then
@@ -56,11 +55,6 @@ for i in $(seq 1 30); do
   fi
   sleep 1
 done
-
-# The backend restores Codex hosts, including an agent named "agentchat".
-if [ -f "$META_FILE" ] && python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("transport") != "app-server")' "$META_FILE"; then
-  exit 0
-fi
 
 # Check if agentchat tmux session already exists
 if tmux has-session -t agentchat 2>/dev/null; then

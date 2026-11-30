@@ -20,6 +20,15 @@
       ]
     },
     {
+      "name": "backend does not own the Codex host process",
+      "include": ["backend-v2.js"],
+      "forbiddenResolvedPrefixes": [
+        "scripts/agent-host.js",
+        "lib/codex-agent-host.js",
+        "lib/codex-app-server-client.js"
+      ]
+    },
+    {
       "name": "dashboard modules do not import backend or remote runtime owners",
       "include": [
         "lib/dashboard/"

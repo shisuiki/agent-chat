@@ -55,6 +55,13 @@ dispatch() {
     echo "Expected executable: $target_path" >&2
     exit 127
   fi
+  # System services invoking the CLI may lack the lingering user's login environment.
+  case "$target" in
+    agent-up|agent-down|agent-ls)
+      if [[ "$OSTYPE" == linux* && -z "${XDG_RUNTIME_DIR:-}" && -S "/run/user/$UID/bus" ]]; then
+        export XDG_RUNTIME_DIR="/run/user/$UID"
+      fi ;;
+  esac
   AGENTCHAT_INTERNAL_DISPATCH=1 exec "$target_path" "$@"
 }
 

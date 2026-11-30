@@ -157,11 +157,18 @@ Run `agentchat down <agent>` on the agent's host. For tmux agents, check the ses
 
 ### Codex host recovery and per-agent environment
 
-On a full Linux installation, the backend restores enabled local app-server hosts when
-`agent-chat-v2.service` starts. The watcher retries crashed hosts with backoff and resumes
-the saved thread. An accepted `agentchat down` disables recovery, including during backoff.
-A later `agentchat up` enables it again. Existing app-server records use their last up/down
-timestamps until the next explicit launch or stop. The macOS checkout runs hosts detached.
+On Linux, `agentchat up` enables and starts one systemd user service per app-server host.
+With linger enabled, the user manager starts it at boot and restarts failed hosts after 5 seconds,
+up to six starts per two minutes. The host resumes its saved thread. Backend restarts leave
+ongoing turns in the host's own cgroup. Use `agentchat ls` to see the unit name and state.
+An accepted `agentchat down` disables the unit and stops its cgroup, including during a restart.
+
+Check linger with `loginctl show-user "$(id -un)" -p Linger`. Without linger or a reachable user
+bus, a new Linux host starts detached with a warning. To enable boot recovery, run
+`loginctl enable-linger "$(id -un)"`, verify `systemctl --user show` succeeds, then stop and
+start the agent. Use the same down/up sequence to migrate an existing detached host after its
+current turn finishes. macOS runs hosts detached. The unit reads the agent's launch environment from
+`host.env` in its private state directory (mode 0600).
 
 For an agent with a separate login and a local HTTP/SOCKS proxy, stop the agent, then run
 the following in Bash. Supply its existing working directory and resume ID as usual.

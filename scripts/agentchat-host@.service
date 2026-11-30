@@ -1,0 +1,19 @@
+[Unit]
+Description=Agent Chat Codex host for %I
+StartLimitIntervalSec=120
+StartLimitBurst=6
+
+[Service]
+Type=exec
+EnvironmentFile=%E/agentchat/hosts/%i/host.env
+# env immediately execs Node; escaped instance names are valid in these arguments.
+ExecStart=/usr/bin/env "%E/agentchat/hosts/%i/node" "%E/agentchat/hosts/%i/agent-host.js" --config "%E/agentchat/hosts/%i/host.json" --recover
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+StandardOutput=append:%E/agentchat/hosts/%i/host.log
+StandardError=inherit
+UMask=0077
+
+[Install]
+WantedBy=default.target

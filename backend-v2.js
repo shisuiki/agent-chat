@@ -6114,11 +6114,4 @@ if (process.argv[1] === __filename) {
     optional: BACKEND_STARTUP_OPTIONAL_ENV,
   });
   startServer();
-  if (process.platform === 'linux') {
-    execFile('python3', [path.join(REPO_ROOT, 'scripts/watch-agent-host.py'), 'boot', path.join(DATA_DIR, 'agents')], {
-      env: { ...process.env, PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH },
-    }, (error, _out, stderr) => {
-      if (error || stderr) console.error('[host boot]', stderr || error.message);
-    });
-  }
 }

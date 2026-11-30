@@ -11,7 +11,6 @@ import { assertRuntimeDir, isLocalAgentServer as isLocalServerIdentity, resolveL
 import { enforceStartupConfig } from './lib/startup-config.js';
 import { createDashboardMutationBoundary } from './lib/dashboard/request-boundary.js';
 import { installDashboardPageRoutes } from './lib/dashboard/page-routes.js';
-import { installAlertProxyRoutes } from './lib/dashboard/proxy-routes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.dirname(__filename);
@@ -1555,43 +1554,6 @@ app.delete('/api/agents/:name', async (req, res) => {
   }
 });
 
-// ── Framework Presets proxy APIs ─────────────────────────────────────
-app.get('/api/framework-presets', async (_req, res) => {
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/framework-presets`);
-    const data = await r.json().catch(() => ({ error: `backend status ${r.status}` }));
-    res.status(r.status).json(data);
-  } catch (e) { res.status(502).json({ error: 'backend unreachable', detail: e.message }); }
-});
-
-app.post('/api/framework-presets', async (req, res) => {
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/framework-presets`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req.body || {}),
-    });
-    const data = await r.json().catch(() => ({ error: `backend status ${r.status}` }));
-    res.status(r.status).json(data);
-  } catch (e) { res.status(502).json({ error: 'backend unreachable', detail: e.message }); }
-});
-
-app.put('/api/framework-presets/:id', async (req, res) => {
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/framework-presets/${encodeURIComponent(req.params.id)}`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req.body || {}),
-    });
-    const data = await r.json().catch(() => ({ error: `backend status ${r.status}` }));
-    res.status(r.status).json(data);
-  } catch (e) { res.status(502).json({ error: 'backend unreachable', detail: e.message }); }
-});
-
-app.delete('/api/framework-presets/:id', async (req, res) => {
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/framework-presets/${encodeURIComponent(req.params.id)}`, { method: 'DELETE' });
-    const data = await r.json().catch(() => ({ error: `backend status ${r.status}` }));
-    res.status(r.status).json(data);
-  } catch (e) { res.status(502).json({ error: 'backend unreachable', detail: e.message }); }
-});
-
 // SSE for queue updates (reuse existing SSE clients, send typed events)
 function queueSnapshot() {
   const items = [];
@@ -1929,10 +1891,6 @@ async function sweepPaneSnapshots() {
   }
 }
 
-installAlertProxyRoutes(app, { backendBaseUrl: BACKEND_V2_URL, backendFetch });
-
-// Backend SSE consumer — forward alert events to dashboard clients
-const ALERT_SSE_EVENTS = new Set(['alert_created', 'alert_updated', 'alert_resolved', 'alert_deleted', 'message']);
 let backendSSEAbort = null;
 async function connectBackendSSE() {
   if (!runtimeLoopsStarted) return;
@@ -1954,7 +1912,7 @@ async function connectBackendSSE() {
         if (line.startsWith('event: ')) { currentEvent = line.slice(7).trim(); }
         else if (line.startsWith('data: ')) { currentData = line.slice(6); }
         else if (line === '') {
-          if (ALERT_SSE_EVENTS.has(currentEvent) && currentData) {
+          if (currentEvent === 'message' && currentData) {
             const frame = `event: ${currentEvent}\ndata: ${currentData}\n\n`;
             broadcastSseFrame(frame);
           }
@@ -1965,7 +1923,7 @@ async function connectBackendSSE() {
     }
   } catch (e) {
     if (e.name !== 'AbortError') {
-      console.debug(`[alert-sse] backend SSE disconnected: ${e.message}`);
+      console.debug(`[message-sse] backend SSE disconnected: ${e.message}`);
     }
   }
   if (backendSSEAbort === ac) backendSSEAbort = null;

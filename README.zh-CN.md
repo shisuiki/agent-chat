@@ -8,9 +8,9 @@ Agent Chat 是一个本地优先的多 Agent 协作系统，面向 Claude Code�
 
 | 组件 | 职责 |
 | --- | --- |
-| `backend-v2.js` | 核心 API、持久化 JSON 存储、Agent 注册、任务图、告警、SSE 流和认证边界 |
+| `backend-v2.js` | 核心 API、持久化 JSON 存储、Agent 注册、SSE 流和认证边界 |
 | `server.js` | 本地控制台，以及队列和提醒投递入口 |
-| `push-relay.js` | 本地 SSE 消费者，将通知注入本机 tmux pane |
+| `push-relay.js` | 本地 SSE 消费者，将通知投递到本机 tmux pane 或 Codex 宿主套接字 |
 | `mcp-server.js` | 每个 Agent 使用的 MCP 服务，向 Claude/Codex 暴露消息工具 |
 | `bridge-matrix.js` | 可选 Matrix 桥接，用于外部房间和操作员 |
 | `bin/agentchat` | 统一 CLI 分发入口 |
@@ -29,7 +29,7 @@ Agent Chat 是一个本地优先的多 Agent 协作系统，面向 Claude Code�
 | --- | --- | --- |
 | `agent-chat-v2.service` | `backend-v2.js` | 优先启动 |
 | `agent-chat.service` | `server.js` | 控制台和本地队列表面 |
-| `agent-chat-push-relay.service` | `push-relay.js` | 本地 tmux 通知中继 |
+| `agent-chat-push-relay.service` | `push-relay.js` | 本地通知中继 |
 
 ## 前置要求
 
@@ -258,7 +258,6 @@ agentchat verify-remote --samples 2 --interval 16 --expect-version <short-sha>
 | `AGENTCHAT_HOMEDIR` | `~/.agentchat` | 每个 Agent 状态目录的根路径（`agents/agent_<name>/state`：agent token、MCP pid） |
 | `AGENTCHAT_AGENT_TOKEN_MODE` | `.env.example` 中为 `hard` | 每个 Agent token 的校验模式 |
 | `AGENT_IDLE_THRESHOLD_MS` | `20000` | 推送投递前判断空闲的阈值 |
-| `AGENT_SCOPE_MONITOR_ENABLED` | `true` | 启用本地资源监控 |
 | `OFFLINE_CATCHUP_LIST_LIMIT` | `50` | 离线补发消息上限 |
 | `REMINDER_MERGE_PREVIEW_LIMIT` | `20` | 提醒合并预览上限 |
 
@@ -316,8 +315,6 @@ agentchat maintain --dry-run
 | --- | --- |
 | `/` | Agent 总览 |
 | `/agents/<name>` | Agent 详情、终端捕获 |
-| `/alerts` | 告警面板 |
-| `/config` | Agent 和预设配置 |
 
 ### Codex app-server 传输
 
@@ -327,7 +324,11 @@ agentchat maintain --dry-run
 agentchat up budget "$HOME/work/budget" codex --transport app-server
 ```
 
-它会启动一个后台 host（`scripts/agent-host.js`），由 host 拉起 `codex app-server`、恢复该 agent 的线程（`data/agents/<name>/resume-id`），并把每条推送通知作为真实的 turn 投递；agent 仍通过 agent-chat MCP 工具读信和回复。状态目录（`host.sock`、`host.pid`、`host.log`）在 `${AGENTCHAT_HOMEDIR:-~/.agentchat}/agents/agent_<name>/state`。在终端接管对话（同一线程不要同时运行两端）：
+它会启动一个后台 host（`scripts/agent-host.js`），由 host 拉起 `codex app-server`、恢复该 agent 的线程（`data/agents/<name>/resume-id`），并把每条推送通知作为真实的 turn 投递；agent 仍通过 agent-chat MCP 工具读信和回复。状态目录（`host.sock`、`host.pid`、`host.log`）在 `${AGENTCHAT_HOMEDIR:-~/.agentchat}/agents/agent_<name>/state`。Linux 上启用 linger 后，每个宿主由独立的用户级 systemd 服务 `agentchat-host@<instance>.service` 管理。宿主崩溃或主机重启后会恢复，部署时重启 backend 不影响正在进行的回合。缺少 linger 或用户总线时，CLI 会提示并以后台进程运行。macOS 也使用后台进程。
+
+用可重复的 `--env KEY=VALUE` 保存每个 agent 的环境。变量保存在权限为 0600 的 `meta.json`，启动和恢复时都会生效。`agentchat ls --all` 显示变量名。设置 `CODEX_HOME` 可以选用独立的登录凭据和会话目录。
+
+在终端接管对话时，先停止宿主。
 
 ```bash
 agentchat down budget                       # turn 运行中会拒绝；会打印 resume id
@@ -375,7 +376,6 @@ npm run check:remote-sync
 
 - `OPERATIONS.md` - 服务健康、部署、事故和维护的操作员手册。
 - `remote/README.md` - 远程中继包的安装和运维说明。
-- `ROADMAP-remote.md` - 已被取代的远程规划归档；保留作历史背景，请使用当前运行手册。
 
 ## 许可证
 

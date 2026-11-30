@@ -2,7 +2,7 @@
 // Entry point for the per-agent codex app-server host (`agentchat up <name> codex --transport app-server`).
 // Usage: node scripts/agent-host.js --config <stateDir>/host.json
 import { readFileSync } from 'fs';
-import { CodexAgentHost, resolveHostConfig } from '../lib/codex-agent-host.js';
+import { CodexAgentHost, readResumeId, resolveHostConfig } from '../lib/codex-agent-host.js';
 
 function parseArgs(argv) {
   const args = { config: null };
@@ -10,6 +10,8 @@ function parseArgs(argv) {
     if (argv[i] === '--config' && i + 1 < argv.length) {
       args.config = argv[i + 1];
       i += 1;
+    } else if (argv[i] === '--recover') {
+      args.recover = true;
     } else if (argv[i] === '-h' || argv[i] === '--help') {
       args.help = true;
     }
@@ -25,7 +27,13 @@ if (args.help || !args.config) {
 
 let config;
 try {
-  config = resolveHostConfig(JSON.parse(readFileSync(args.config, 'utf-8')));
+  const raw = JSON.parse(readFileSync(args.config, 'utf-8'));
+  config = resolveHostConfig(raw);
+  if (args.recover && config.fresh) {
+    // A new thread saved by this launch survives subsequent host restarts.
+    const saved = readResumeId(config.resumeIdFile);
+    if (saved && saved !== raw.previousResumeId) config.fresh = false;
+  }
 } catch (error) {
   console.error(`[agent-host] invalid config ${args.config}: ${error.message}`);
   process.exit(2);
@@ -37,10 +45,10 @@ for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   process.on(signal, () => { void host.shutdown(signal, { exitCode: 0, notifyBackend: true }); });
 }
 process.on('unhandledRejection', (reason) => {
-  console.error(`[agent-host ${config.name}] unhandled rejection: ${reason?.message || reason}`);
+  console.error(`[agent-host ${config.name}] unhandled rejection: ${host.redact(reason?.message || reason)}`);
 });
 
 host.start().catch((error) => {
-  console.error(`[agent-host ${config.name}] failed to start: ${error.message}`);
+  console.error(`[agent-host ${config.name}] failed to start: ${host.redact(error.message)}`);
   void host.shutdown('start-failed', { exitCode: 1, notifyBackend: false });
 });

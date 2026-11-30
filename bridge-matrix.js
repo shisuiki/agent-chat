@@ -115,19 +115,7 @@ const WARNING_DEDUPE_WINDOW_MS = Number.isFinite(WARNING_DEDUPE_WINDOW_MS_RAW) &
   : 300_000; // 5 minutes default
 const WARNING_CB_THRESHOLD = 3;     // consecutive failures before circuit opens
 const WARNING_CB_COOLDOWN_MS = 60_000; // 1 minute cooldown when circuit is open
-const SYSTEM_INFO_ALERT_SEVERITY_MAP = {
-  swap_high: 'critical',
-  server_offline: 'critical',
-  agent_blocked: 'warning',
-  mcp_missing: 'warning',
-  agent_offline: 'warning',
-  resource_alert: 'warning',
-  agent_rule: 'warning',
-  bridge_warning: 'warning',
-  mcp_recovered: 'info',
-  swap_clear: 'info',
-  server_takeover: 'info',
-};
+const SYSTEM_INFO_WARNING_TYPES = new Set(['bridge_warning', 'agent_blocked', 'mcp_missing']);
 const SYSTEM_INFO_WARNING_COOLDOWN_MS_RAW = Number.parseInt(process.env.BRIDGE_SYSTEM_INFO_WARNING_COOLDOWN_MS || '300000', 10);
 const SYSTEM_INFO_WARNING_COOLDOWN_MS = Number.isFinite(SYSTEM_INFO_WARNING_COOLDOWN_MS_RAW) && SYSTEM_INFO_WARNING_COOLDOWN_MS_RAW > 0
   ? SYSTEM_INFO_WARNING_COOLDOWN_MS_RAW
@@ -3092,18 +3080,15 @@ export class MatrixBridge {
     let warningCooldownKey = null;
     let warningCooldownAt = 0;
     if (alertType) {
-      const severity = SYSTEM_INFO_ALERT_SEVERITY_MAP[alertType] || 'info';
-      if (severity === 'info') return;
-      if (severity === 'warning') {
-        const now = Date.now();
-        const dedupeKey = (typeof event?.dedupeKey === 'string' && event.dedupeKey.trim())
-          ? event.dedupeKey.trim()
-          : `${alertType}:${summary}`;
-        const lastSent = this._recentSystemInfoWarningKeys.get(dedupeKey) || 0;
-        if ((now - lastSent) < SYSTEM_INFO_WARNING_COOLDOWN_MS) return;
-        warningCooldownKey = dedupeKey;
-        warningCooldownAt = now;
-      }
+      if (!SYSTEM_INFO_WARNING_TYPES.has(alertType)) return;
+      const now = Date.now();
+      const dedupeKey = (typeof event?.dedupeKey === 'string' && event.dedupeKey.trim())
+        ? event.dedupeKey.trim()
+        : `${alertType}:${summary}`;
+      const lastSent = this._recentSystemInfoWarningKeys.get(dedupeKey) || 0;
+      if ((now - lastSent) < SYSTEM_INFO_WARNING_COOLDOWN_MS) return;
+      warningCooldownKey = dedupeKey;
+      warningCooldownAt = now;
     }
     const roomId = roomForGroup('info');
     if (!roomId) {

@@ -30,6 +30,10 @@ Most files here are managed by root-level generators/sync checks:
 - `.env.example`
 - `install-remote.sh`
 
+The remote launcher accepts repeatable `--env KEY=VALUE` options. It saves the
+agent's environment privately, uses `CODEX_HOME` for Codex rollout lookup and
+applies the overrides to its tmux launch. `agentchat ls --all` lists the names.
+
 ## CLI Migration
 
 - New unified CLI: `agentchat`

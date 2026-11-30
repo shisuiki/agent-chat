@@ -8,9 +8,9 @@ Agent Chat is a local-first coordination system for Claude Code, Codex, and othe
 
 | Component | Role |
 | --- | --- |
-| `backend-v2.js` | Central API, durable JSON stores, agent registry, alerts, SSE stream, auth boundary |
+| `backend-v2.js` | Central API, durable JSON stores, agent registry, SSE stream, auth boundary |
 | `server.js` | Local dashboard and queue/reminder delivery surface |
-| `push-relay.js` | Local SSE consumer that injects notifications into local tmux panes |
+| `push-relay.js` | Consumes SSE and delivers notifications to local tmux panes or Codex host sockets |
 | `mcp-server.js` | Per-agent MCP server exposing messaging tools to Claude/Codex |
 | `bridge-matrix.js` | Optional Matrix bridge for external rooms and operators |
 | `bin/agentchat` | Unified CLI dispatcher |
@@ -29,7 +29,7 @@ Systemd units installed by the full installer:
 | --- | --- | --- |
 | `agent-chat-v2.service` | `backend-v2.js` | Starts first |
 | `agent-chat.service` | `server.js` | Dashboard and local queue surface |
-| `agent-chat-push-relay.service` | `push-relay.js` | Local tmux notification relay |
+| `agent-chat-push-relay.service` | `push-relay.js` | Local notification relay |
 
 ## Prerequisites
 
@@ -258,7 +258,6 @@ Most local configuration lives in `.env`. The installer creates it from `.env.ex
 | `AGENTCHAT_HOMEDIR` | `~/.agentchat` | Root of per-agent state dirs (`agents/agent_<name>/state`: agent token, MCP pid) |
 | `AGENTCHAT_AGENT_TOKEN_MODE` | `hard` in `.env.example` | Per-agent token enforcement mode |
 | `AGENT_IDLE_THRESHOLD_MS` | `20000` | Idle threshold for push delivery |
-| `AGENT_SCOPE_MONITOR_ENABLED` | `true` | Enable local resource monitoring |
 | `OFFLINE_CATCHUP_LIST_LIMIT` | `50` | Offline catchup message limit |
 | `REMINDER_MERGE_PREVIEW_LIMIT` | `20` | Reminder merge preview limit |
 
@@ -316,8 +315,6 @@ Dashboard pages:
 | --- | --- |
 | `/` | Fleet monitor |
 | `/agents/<name>` | Agent detail, terminal capture |
-| `/alerts` | Alert dashboard |
-| `/config` | Agent and preset configuration |
 
 ### Codex app-server transport
 
@@ -327,7 +324,7 @@ tmux is the default transport. A Codex agent can instead run without a pane:
 agentchat up budget "$HOME/work/budget" codex --transport app-server [--model <m>] [--extra-args "-c key=value"]
 ```
 
-This starts a detached per-agent host (`scripts/agent-host.js`) that spawns `codex app-server`,
+This starts a per-agent host (`scripts/agent-host.js`) that spawns `codex app-server`,
 resumes the agent's thread (the id in `data/agents/<name>/resume-id`, or starts and saves a new
 one), and turns every push notification into a real turn (`turn/start`; queued while a turn runs;
 `urgent` uses `turn/steer`). Settings match the tmux launch: workdir as cwd, `--yolo`
@@ -347,7 +344,13 @@ overrides, so the agent still reads and replies through the agent-chat MCP tools
   signals for these agents.
 - The host restarts a crashed `codex app-server` with backoff (`AGENT_HOST_RESTART_BACKOFF_MS`) and
   resumes the thread; after `AGENT_HOST_MAX_FAILURES` (default 5) consecutive failures it exits
-  with status 3 and marks the agent offline.
+  with status 3 and reports the offline transition. On Linux with a user systemd manager and linger,
+  each host has its own `agentchat-host@<instance>.service`. It resumes after a crash or reboot
+  and keeps running across backend deployments. If the manager or linger is unavailable, the
+  CLI warns and launches detached. macOS also runs detached.
+- Repeat `--env KEY=VALUE` to save environment overrides for this agent. They live in its
+  mode-0600 `meta.json` and apply on subsequent launches and restarts. `agentchat ls --all`
+  shows the configured variable names. Set `CODEX_HOME` to select the agent's login and rollouts.
 
 Taking over the conversation in a terminal (never run both at once on the same thread):
 
@@ -398,7 +401,6 @@ The repository intentionally ignores runtime data, logs, local `.env`, local MCP
 
 - `OPERATIONS.md` - Operator runbook for service health, deploys, incidents, and maintenance.
 - `remote/README.md` - Remote relay package setup and operation.
-- `ROADMAP-remote.md` — Superseded remote planning archive; keep it as historical context and use current runbooks instead.
 
 ## License
 

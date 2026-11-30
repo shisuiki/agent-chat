@@ -10,7 +10,7 @@ fi
 # agent-up — Quick agent launcher with resume support
 #
 # Usage:
-#   agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"]
+#   agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"] [--env KEY=VALUE]
 #
 # If path is omitted, reads from saved meta.json (previous agent-down).
 # If --fresh is not set, resume-id is required for strict resume (no silent fallback).
@@ -82,7 +82,7 @@ AUTH_HEADER=""
 
 usage() {
   cat <<'USAGE'
-Usage: agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"]
+Usage: agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"] [--env KEY=VALUE]
 
   name         tmux session name / agent name
   path         working directory (optional if previously saved)
@@ -93,6 +93,7 @@ Usage: agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--a
   --allow-shared-workspace allow launching when another agent already uses the same path
   --model      model name passed to claude/codex at startup
   --extra-args additional raw startup args passed to claude/codex
+  --env KEY=VALUE  persist a launch environment override (repeatable); ls lists names only
 USAGE
 }
 
@@ -441,6 +442,7 @@ AGENT_PATH=""
 TYPE=""
 MODEL=""
 EXTRA_ARGS=""
+ENV_OVERRIDES=()
 EXPLICIT_RESUME_ID=""
 
 while [ $# -gt 0 ]; do
@@ -471,6 +473,14 @@ while [ $# -gt 0 ]; do
         exit 1
       fi
       MODEL="$2"
+      shift 2
+      ;;
+    --env)
+      if [ "$#" -lt 2 ] || ! [[ "$2" =~ ^[A-Za-z_][A-Za-z_0-9]*= ]]; then
+        echo "Error: --env requires KEY=VALUE with a valid variable name." >&2
+        exit 1
+      fi
+      ENV_OVERRIDES+=("$2")
       shift 2
       ;;
     --extra-args)
@@ -538,6 +548,10 @@ if [ -f "$META_FILE" ]; then
   SAVED_SESSION_ID=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('sessionId',''))" 2>/dev/null || true)
   SAVED_STATE_DIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('stateDir',''))" 2>/dev/null || true)
 fi
+
+LAUNCH_META="$BASE_DIR/lib/agent-launch.py"
+AGENT_ENV_JSON="$(printf '%s\0' ${ENV_OVERRIDES[@]+"${ENV_OVERRIDES[@]}"} | python3 "$LAUNCH_META" environment "$META_FILE")"
+AGENT_CODEX_HOME="$(AGENT_ENV_JSON="$AGENT_ENV_JSON" python3 -c 'import json, os; print(json.loads(os.environ["AGENT_ENV_JSON"]).get("CODEX_HOME", os.environ.get("CODEX_HOME")) or os.path.expanduser("~/.codex"))')"
 
 # Apply defaults from meta
 [ -z "$AGENT_PATH" ] && AGENT_PATH="$SAVED_PATH"
@@ -736,7 +750,7 @@ is_valid_uuid() {
 
 codex_session_file_for_id() {
   local sid="$1"
-  local sessions_dir="$HOME/.codex/sessions"
+  local sessions_dir="$AGENT_CODEX_HOME/sessions"
   [ -n "$sid" ] || return 1
   [ -d "$sessions_dir" ] || return 1
   find "$sessions_dir" -type f -name "*${sid}*.jsonl" 2>/dev/null | sort -r | head -1
@@ -894,7 +908,7 @@ capture_resume_id_from_claude_files() {
 capture_resume_id_from_codex_files() {
   local baseline_file="${1:-}"
   local sessions_dir sid
-  sessions_dir="$HOME/.codex/sessions"
+  sessions_dir="$AGENT_CODEX_HOME/sessions"
   [ -d "$sessions_dir" ] || return 1
   sid=$(SESSIONS_DIR="$sessions_dir" BASELINE_FILE="$baseline_file" AGENT_PATH_EXPECTED="$AGENT_PATH" AGENT_NAME_EXPECTED="$NAME" python3 - <<'PY' 2>/dev/null || true
 import os
@@ -986,7 +1000,7 @@ PY
 snapshot_codex_session_ids() {
   local out_file="$1"
   local sessions_dir
-  sessions_dir="$HOME/.codex/sessions"
+  sessions_dir="$AGENT_CODEX_HOME/sessions"
   if [ ! -d "$sessions_dir" ]; then
     : > "$out_file"
     return 0
@@ -1214,7 +1228,7 @@ ensure_codex_project_trust() {
 
   local status
   status="$(
-    CODEX_CONFIG="$HOME/.codex/config.toml" AGENT_PATH="$AGENT_PATH" python3 - <<'PY'
+    CODEX_CONFIG="$AGENT_CODEX_HOME/config.toml" AGENT_PATH="$AGENT_PATH" python3 - <<'PY'
 import os
 import pathlib
 import re
@@ -1391,6 +1405,10 @@ fi
 
 # ── Check existing session ───────────────────────────────────────────
 if tmux has-session -t "$TMUX_TARGET" 2>/dev/null; then
+  if [ -n "${ENV_OVERRIDES[0]+set}" ]; then
+    echo "Stop '$NAME' before changing its launch environment." >&2
+    exit 1
+  fi
   # Keep backend online mapping fresh even when session was started outside agent-up.
   register_backend_agent
   if [ "$ATTACH" = true ]; then
@@ -1487,60 +1505,13 @@ SCOPE_UNIT_META=""
 if [ "$AGENT_SCOPE_ENABLE" = "1" ] && have_cmd systemd-run; then
   SCOPE_UNIT_META="$(scope_unit_for_agent "$NAME")"
 fi
-if [ -f "$META_FILE" ]; then
-  # Update lastUp
-  META_FILE="$META_FILE" AGENT_PATH="$AGENT_PATH" TYPE="$TYPE" MODEL="$MODEL" EXTRA_ARGS="$EXTRA_ARGS" SESSION_ID="$SESSION_ID" NOW="$NOW" \
-    AGENT_SCOPE_ENABLE="$AGENT_SCOPE_ENABLE" SCOPE_UNIT_META="$SCOPE_UNIT_META" \
-    AGENT_SCOPE_MEMORY_HIGH_MB="$AGENT_SCOPE_MEMORY_HIGH_MB" AGENT_SCOPE_MEMORY_MAX_MB="$AGENT_SCOPE_MEMORY_MAX_MB" AGENT_SCOPE_MEMORY_SWAP_MAX_MB="$AGENT_SCOPE_MEMORY_SWAP_MAX_MB" \
-    python3 - <<'PY'
-import json
-import os
-
-meta_file = os.environ["META_FILE"]
-with open(meta_file) as f:
-    data = json.load(f)
-data["path"] = os.environ["AGENT_PATH"]
-data["type"] = os.environ["TYPE"]
-data["model"] = os.environ["MODEL"]
-data["extraArgs"] = os.environ["EXTRA_ARGS"]
-data["sessionId"] = os.environ["SESSION_ID"]
-data["lastUp"] = os.environ["NOW"]
-data["scopeEnabled"] = os.environ.get("AGENT_SCOPE_ENABLE", "0") == "1"
-data["scopeUnit"] = os.environ.get("SCOPE_UNIT_META", "")
-data["scopeMemoryHighMB"] = int(os.environ.get("AGENT_SCOPE_MEMORY_HIGH_MB", "0") or 0)
-data["scopeMemoryMaxMB"] = int(os.environ.get("AGENT_SCOPE_MEMORY_MAX_MB", "0") or 0)
-data["scopeMemorySwapMaxMB"] = int(os.environ.get("AGENT_SCOPE_MEMORY_SWAP_MAX_MB", "0") or 0)
-with open(meta_file, "w") as f:
-    json.dump(data, f, indent=2)
-PY
-else
-  # Create new meta
-  META_FILE="$META_FILE" NAME="$NAME" AGENT_PATH="$AGENT_PATH" TYPE="$TYPE" MODEL="$MODEL" EXTRA_ARGS="$EXTRA_ARGS" SESSION_ID="$SESSION_ID" NOW="$NOW" \
-    AGENT_SCOPE_ENABLE="$AGENT_SCOPE_ENABLE" SCOPE_UNIT_META="$SCOPE_UNIT_META" \
-    AGENT_SCOPE_MEMORY_HIGH_MB="$AGENT_SCOPE_MEMORY_HIGH_MB" AGENT_SCOPE_MEMORY_MAX_MB="$AGENT_SCOPE_MEMORY_MAX_MB" AGENT_SCOPE_MEMORY_SWAP_MAX_MB="$AGENT_SCOPE_MEMORY_SWAP_MAX_MB" \
-    python3 - <<'PY'
-import json
-import os
-
-data = {
-    "name": os.environ["NAME"],
-    "path": os.environ["AGENT_PATH"],
-    "type": os.environ["TYPE"],
-    "model": os.environ["MODEL"],
-    "extraArgs": os.environ["EXTRA_ARGS"],
-    "sessionId": os.environ["SESSION_ID"],
-    "scopeEnabled": os.environ.get("AGENT_SCOPE_ENABLE", "0") == "1",
-    "scopeUnit": os.environ.get("SCOPE_UNIT_META", ""),
-    "scopeMemoryHighMB": int(os.environ.get("AGENT_SCOPE_MEMORY_HIGH_MB", "0") or 0),
-    "scopeMemoryMaxMB": int(os.environ.get("AGENT_SCOPE_MEMORY_MAX_MB", "0") or 0),
-    "scopeMemorySwapMaxMB": int(os.environ.get("AGENT_SCOPE_MEMORY_SWAP_MAX_MB", "0") or 0),
-    "createdAt": os.environ["NOW"],
-    "lastUp": os.environ["NOW"],
-}
-with open(os.environ["META_FILE"], "w") as f:
-    json.dump(data, f, indent=2)
-PY
-fi
+AGENT_ENV_JSON="$AGENT_ENV_JSON" NAME="$NAME" NOW="$NOW" AGENT_PATH="$AGENT_PATH" TYPE="$TYPE" \
+  MODEL="$MODEL" EXTRA_ARGS="$EXTRA_ARGS" SESSION_ID="$SESSION_ID" \
+  AGENT_SCOPE_ENABLE="$AGENT_SCOPE_ENABLE" SCOPE_UNIT_META="$SCOPE_UNIT_META" \
+  AGENT_SCOPE_MEMORY_HIGH_MB="$AGENT_SCOPE_MEMORY_HIGH_MB" AGENT_SCOPE_MEMORY_MAX_MB="$AGENT_SCOPE_MEMORY_MAX_MB" \
+  AGENT_SCOPE_MEMORY_SWAP_MAX_MB="$AGENT_SCOPE_MEMORY_SWAP_MAX_MB" \
+  LAUNCH_TRANSPORT= LAUNCH_STATE_DIR= \
+  python3 "$LAUNCH_META" save "$META_FILE"
 
 # ── Create tmux session ──────────────────────────────────────────────
 echo "Creating tmux session '$NAME' in $AGENT_PATH..."
@@ -1618,6 +1589,7 @@ elif [ -n "$RUNTIME_DIR" ]; then
   write_launch_env "AGENT_CHAT_RUNTIME_DIR" "$RUNTIME_DIR"
 fi
 write_launch_env_from_env "AGENTCHAT_HOMEDIR"
+python3 "$LAUNCH_META" shell "$META_FILE" >> "$LAUNCH_ENV_FILE"
 
 # ── Build init prompt for fresh starts ────────────────────────────────
 INIT_PROMPT="Your name is ${NAME}. You have an MCP tool server called '${MCP_SERVER_NAME}' for communicating with other agents and humans. Key tools: check_inbox() to read messages, send_message(to, summary, full) to DM, post(group, summary, full, mentions) for group messages, whoami() to see your identity and available agents/groups. Check your inbox now to see if there are any messages for you."

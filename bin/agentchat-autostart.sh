@@ -16,7 +16,6 @@ fi
 RUNTIME_DIR="${AGENT_CHAT_RUNTIME_DIR:-$BASE_DIR}"
 AGENT_DIR="$RUNTIME_DIR/data/agents/agentchat"
 RESUME_FILE="$AGENT_DIR/resume-id"
-META_FILE="$AGENT_DIR/meta.json"
 
 resolve_home_dir() {
   if [ -n "${AGENTCHAT_HOME_DIR:-}" ]; then

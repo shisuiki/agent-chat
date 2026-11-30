@@ -69,7 +69,7 @@ Scope:
   Stops a tmux session on the current runtime host only.
   The backend is used for name resolution, active-work guard, and offline marking.
   App-server agents (agentchat up ... --transport app-server) are stopped through the
-  local host's control socket instead; the host refuses while a turn is running.
+  local host's control socket. Down disables the systemd user service after the busy check.
 
 Options:
   --kill      archive and force-kill the local tmux session
@@ -500,17 +500,26 @@ while [ $# -gt 0 ]; do
 done
 
 # ── App-server host transport (agentchat up ... --transport app-server) ──
-HOST_STATE_DIR="$(META_FILE="$DATA_DIR/$NAME/meta.json" python3 - <<'PY' 2>/dev/null || true
-import json
-import os
+HOST_AGENT_DIR="$DATA_DIR/$NAME"
+HOST_STATE_DIR="$(python3 - "$HOST_AGENT_DIR/meta.json" "$NAME" <<'PY'
+import json, os, sys
 try:
-    with open(os.environ["META_FILE"]) as handle:
-        print(json.load(handle).get("stateDir") or "")
-except Exception:
-    print("")
+    with open(sys.argv[1]) as handle:
+        meta = json.load(handle)
+    if meta.get("transport") == "app-server":
+        homes = os.environ.get("AGENTCHAT_HOMEDIR") or os.path.expanduser("~/.agentchat")
+        print(meta.get("stateDir") or os.path.join(homes, "agents", "agent_" + sys.argv[2], "state"))
+except (OSError, ValueError):
+    pass
 PY
 )"
+HOST_CONFIGURED="$HOST_STATE_DIR"
 [ -n "$HOST_STATE_DIR" ] || HOST_STATE_DIR="${AGENTCHAT_HOMEDIR:-$HOME/.agentchat}/agents/agent_${NAME}/state"
+if [[ "$OSTYPE" == linux* ]] && { [ -n "$HOST_CONFIGURED" ] || [ -e "$HOST_AGENT_DIR/host-control.lock" ]; }; then
+  exec 8>"$HOST_AGENT_DIR/host-control.lock"
+  flock -x 8
+fi
+HOST_UNIT_FILE="$HOST_STATE_DIR/host.unit"
 HOST_SOCKET="$HOST_STATE_DIR/host.sock"
 HOST_PID_FILE="$HOST_STATE_DIR/host.pid"
 
@@ -543,13 +552,30 @@ print(line)
 PY
 }
 
+host_pid_matches() {
+  local pid="$1"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [[ "$OSTYPE" == linux* ]]; then
+    python3 - "$pid" "$HOST_STATE_DIR/host.json" <<'PY' || return 1
+import os, sys
+from pathlib import Path
+try:
+    args = Path(f"/proc/{int(sys.argv[1])}/cmdline").read_bytes().split(b"\0")
+    config = args[args.index(b"--config") + 1]
+    sys.exit(0 if os.path.samefile(config, sys.argv[2]) and any(a.endswith(b"/agent-host.js") for a in args) else 1)
+except (OSError, ValueError, IndexError):
+    sys.exit(1)
+PY
+  else
+    ps -o command= -p "$pid" 2>/dev/null | grep -q 'agent-host\.js' || return 1
+  fi
+}
+
 host_pid() {
   local pid
   pid="$(tr -d '[:space:]' < "$HOST_PID_FILE" 2>/dev/null || true)"
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  ps -o command= -p "$pid" 2>/dev/null | grep -q 'agent-host\.js' || return 1
-  echo "$pid"
+  host_pid_matches "$pid" && echo "$pid"
 }
 
 json_field() {
@@ -567,20 +593,27 @@ PY
 # Returns 1 when no live host exists (caller falls through to the tmux path).
 stop_app_server_host() {
   local status pid reply wait_sec i resume_id
+  local unit=""
+  if [[ "$OSTYPE" == linux* ]] && [ -s "$HOST_UNIT_FILE" ]; then
+    unit="$(cat "$HOST_UNIT_FILE")"
+    systemctl --user show --property=Version --value >/dev/null || exit 1
+  fi
   status="$(host_ctl '{"op":"status"}' 2>/dev/null || true)"
   pid="$(host_pid || true)"
   if [ -z "$status" ] && [ -z "$pid" ]; then
     rm -f "$HOST_SOCKET" "$HOST_PID_FILE"
-    return 1
-  fi
-  if [ -z "$status" ]; then
+    [ -n "$unit" ] || [ -n "$HOST_CONFIGURED" ] || return 1
+    echo "Stopping recovery for '$NAME'."
+  elif [ -z "$status" ]; then
     if [ "$FORCE" != true ]; then
       echo "Error: app-server host for '$NAME' (pid $pid) is not answering on $HOST_SOCKET." >&2
       echo "Rerun with --kill to terminate it." >&2
       exit 1
     fi
-    echo "App-server host for '$NAME' is not answering; sending SIGTERM to pid $pid..."
-    kill -TERM "$pid" 2>/dev/null || true
+    if [ -z "$unit" ]; then
+      echo "App-server host for '$NAME' is not answering; sending SIGTERM to pid $pid..."
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
   else
     [ -n "$pid" ] || pid="$(json_field "$status" pid)"
     # The host checks idleness and stops atomically; a running turn or queued notification refuses.
@@ -596,15 +629,20 @@ stop_app_server_host() {
     fi
     echo "Stopping app-server host for '$NAME' (pid ${pid:-unknown})..."
   fi
+  if [ -e "$HOST_AGENT_DIR/host-autostart" ]; then : > "$HOST_AGENT_DIR/host-autostart"; fi
+  if [ -n "$unit" ]; then
+    systemctl --user disable --now "$unit" || exit 1
+    rm -f "$HOST_UNIT_FILE"
+  fi
   wait_sec="${TIMEOUT:-15}"
   [[ "$wait_sec" =~ ^[0-9]+$ ]] || wait_sec=15
   for ((i = 0; i < wait_sec * 2; i++)); do
-    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    if [ -z "$pid" ] || ! host_pid_matches "$pid"; then
       break
     fi
     sleep 0.5
   done
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  if [ -n "$pid" ] && host_pid_matches "$pid"; then
     if [ "$FORCE" != true ]; then
       echo "Error: app-server host for '$NAME' did not exit within ${wait_sec}s (pid $pid)." >&2
       echo "Rerun with --kill to force it." >&2
@@ -637,7 +675,7 @@ PY
   return 0
 }
 
-if [ -S "$HOST_SOCKET" ] || [ -f "$HOST_PID_FILE" ]; then
+if [ -n "$HOST_CONFIGURED" ] || [ -S "$HOST_SOCKET" ] || [ -f "$HOST_PID_FILE" ]; then
   if stop_app_server_host; then
     exit 0
   fi

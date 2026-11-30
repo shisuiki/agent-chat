@@ -5,6 +5,7 @@
       "include": [
         "lib/agent-state-dir.js",
         "lib/agent-state.js",
+        "scripts/agent-host.js",
         "lib/codex-agent-host.js",
         "lib/codex-app-server-client.js",
         "lib/mcp-server-core.js",
@@ -15,8 +16,16 @@
         "backend-v2.js",
         "server.js",
         "bridge-matrix.js",
-        "lib/alert-store.js",
         "remote/"
+      ]
+    },
+    {
+      "name": "backend does not own the Codex host process",
+      "include": ["backend-v2.js"],
+      "forbiddenResolvedPrefixes": [
+        "scripts/agent-host.js",
+        "lib/codex-agent-host.js",
+        "lib/codex-app-server-client.js"
       ]
     },
     {
@@ -65,21 +74,10 @@
         { "method": "POST", "path": "/api/agents/:name/offline", "owner": "backend.proxy.agents" },
         { "method": "POST", "path": "/api/agents/:name/down", "owner": "dashboard.agent-control" },
         { "method": "DELETE", "path": "/api/agents/:name", "owner": "backend.proxy.agents" },
-        { "method": "POST", "path": "/api/framework-presets", "owner": "backend.proxy.framework-presets" },
-        { "method": "PUT", "path": "/api/framework-presets/:id", "owner": "backend.proxy.framework-presets" },
-        { "method": "DELETE", "path": "/api/framework-presets/:id", "owner": "backend.proxy.framework-presets" },
         { "method": "POST", "path": "/api/redirects", "owner": "dashboard.redirects" },
         { "method": "DELETE", "path": "/api/redirects/:from", "owner": "dashboard.redirects" },
         { "method": "POST", "path": "/api/reminders", "owner": "dashboard.reminders" },
         { "method": "DELETE", "path": "/api/reminders/:id", "owner": "dashboard.reminders" }
-      ]
-    },
-    "lib/dashboard/proxy-routes.js": {
-      "mutationRoutes": [
-        { "method": "POST", "path": "/api/alerts/:id/transition", "owner": "backend.proxy.alerts" },
-        { "method": "POST", "path": "/api/alerts/:id/notes", "owner": "backend.proxy.alerts" },
-        { "method": "PATCH", "path": "/api/alerts/:id", "owner": "backend.proxy.alerts" },
-        { "method": "DELETE", "path": "/api/alerts/:id", "owner": "backend.proxy.alerts" }
       ]
     },
     "backend-v2.js": {
@@ -115,13 +113,6 @@
         { "method": "POST", "path": "/api/agents/:name/runtime", "owner": "agent-runtime.self-report", "auth": "agent-token" },
         { "method": "POST", "path": "/api/runtime/compact", "owner": "operator.runtime-control", "auth": "bearer" },
         { "method": "POST", "path": "/api/runtime/push-delivered", "owner": "delivery.local-ack", "auth": "local-only" },
-        { "method": "POST", "path": "/api/framework-presets", "owner": "operator.runtime-config", "auth": "bearer" },
-        { "method": "PUT", "path": "/api/framework-presets/:id", "owner": "operator.runtime-config", "auth": "bearer" },
-        { "method": "DELETE", "path": "/api/framework-presets/:id", "owner": "operator.runtime-config", "auth": "bearer" },
-        { "method": "POST", "path": "/api/alerts/:id/transition", "owner": "alerts.operator-or-assignee", "auth": "bearer-or-agent-token" },
-        { "method": "POST", "path": "/api/alerts/:id/notes", "owner": "alerts.operator", "auth": "bearer" },
-        { "method": "PATCH", "path": "/api/alerts/:id", "owner": "alerts.operator", "auth": "bearer" },
-        { "method": "DELETE", "path": "/api/alerts/:id", "owner": "alerts.operator", "auth": "bearer" },
         { "method": "POST", "path": "/api/groups", "owner": "bridge.matrix-state", "auth": "bridge-secret" },
         { "method": "POST", "path": "/api/groups/:name/members", "owner": "bridge.matrix-state", "auth": "bridge-secret" },
         { "method": "DELETE", "path": "/api/groups/:name", "owner": "bridge.matrix-state", "auth": "bridge-secret" },
@@ -133,10 +124,6 @@
         { "method": "POST", "path": "/api/messages/:id/suppress", "owner": "messages.recipient-suppression", "auth": "agent-token" }
       ],
       "sensitiveRoutes": [
-        { "method": "GET", "path": "/api/framework-presets", "owner": "operator.runtime-config", "auth": "bearer" },
-        { "method": "GET", "path": "/api/alerts", "owner": "alerts.operator", "auth": "bearer" },
-        { "method": "GET", "path": "/api/alerts/stats", "owner": "alerts.operator", "auth": "bearer" },
-        { "method": "GET", "path": "/api/alerts/:id", "owner": "alerts.operator", "auth": "bearer" },
         { "method": "GET", "path": "/api/media/fetch", "owner": "media.read", "auth": "global-api-auth-only" },
         { "method": "GET", "path": "/api/dm/:agent/history", "owner": "messages.operator-dm-history", "auth": "bearer" },
         { "method": "GET", "path": "/api/messages/:id", "owner": "messages.detail-access", "auth": "message-detail-access" },

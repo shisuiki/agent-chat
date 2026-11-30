@@ -51,7 +51,6 @@ function rememberEnv(keys) {
 
 async function importBackend(runtimeDir) {
   process.env.AGENT_CHAT_RUNTIME_DIR = runtimeDir;
-  process.env.AGENT_SCOPE_MONITOR_ENABLED = 'false';
   process.env.AGENT_JSON_WRITE_BATCH_MS = '0';
   delete process.env.API_TOKEN;
   const backendUrl = pathToFileURL(path.resolve('backend-v2.js')).href;
@@ -104,7 +103,6 @@ describe('backend-v2 lifecycle', () => {
         env: {
           ...process.env,
           AGENT_CHAT_RUNTIME_DIR: probeRuntimeDir,
-          AGENT_SCOPE_MONITOR_ENABLED: 'false',
           AGENT_JSON_WRITE_BATCH_MS: '0',
         },
         timeout: 3000,
@@ -118,7 +116,6 @@ describe('backend-v2 lifecycle', () => {
   test('stopServer clears timers and signal listeners started by startServer', async () => {
     restoreEnv = rememberEnv([
       'AGENT_CHAT_RUNTIME_DIR',
-      'AGENT_SCOPE_MONITOR_ENABLED',
       'AGENT_JSON_WRITE_BATCH_MS',
       'API_TOKEN',
     ]);
@@ -145,7 +142,6 @@ describe('backend-v2 lifecycle', () => {
   test('stopServer cancels pending EADDRINUSE listen retry', async () => {
     restoreEnv = rememberEnv([
       'AGENT_CHAT_RUNTIME_DIR',
-      'AGENT_SCOPE_MONITOR_ENABLED',
       'AGENT_JSON_WRITE_BATCH_MS',
       'API_TOKEN',
     ]);

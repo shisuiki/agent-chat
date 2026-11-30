@@ -442,7 +442,7 @@ describe('backend agents API persistence failures', () => {
     expect(readJson(agentsPath(context.runtimeDir)).patchy).toEqual(before.patchy);
   });
 
-  test('POST /api/agents/:name/offline returns 503, restores online state, and emits no alert on persistence failure', async () => {
+  test('POST /api/agents/:name/offline returns 503 and restores online state on persistence failure', async () => {
     const original = seedAgent({
       name: 'online-agent',
       tmux: 'online-agent:0.0',
@@ -462,7 +462,6 @@ describe('backend agents API persistence failures', () => {
       .post('/api/agents/online-agent/offline')
       .send({ reason: 'lost-tmux', manualDown: false });
     const get = await request(context.app).get('/api/agents/online-agent');
-    const alerts = await request(context.app).get('/api/alerts');
 
     expect(response.status).toBe(503);
     expect(response.body).toEqual({ error: 'agents persistence failed' });
@@ -473,8 +472,6 @@ describe('backend agents API persistence failures', () => {
       tmux: 'online-agent:0.0',
       offlineReason: null,
     });
-    expect(alerts.status).toBe(200);
-    expect(alerts.body).toEqual([]);
     expect(readJson(agentsPath(context.runtimeDir))['online-agent']).toEqual(before['online-agent']);
   });
 

@@ -113,8 +113,6 @@ start_shard "api runtime" \
   tests/api-runtime.test.js
 
 start_shard "backend api" \
-  tests/api-framework-presets.test.js \
-  tests/alert-store.test.js \
   tests/api-agents.test.js \
   tests/api-audit.test.js \
   tests/api-provenance.test.js \

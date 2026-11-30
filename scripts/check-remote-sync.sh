@@ -17,6 +17,7 @@ MIRROR_FILES=(
   "bin/agent-update"
   "bin/self-time-reminder"
   "bin/verify-remote"
+  "lib/agent-launch.py"
   "lib/blocked-patterns.js"
   "lib/eventsource-mini.js"
   "lib/pane-activity.js"

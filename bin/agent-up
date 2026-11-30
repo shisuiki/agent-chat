@@ -10,7 +10,7 @@ fi
 # agent-up — Quick agent launcher with resume support
 #
 # Usage:
-#   agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"] [--transport tmux|app-server]
+#   agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"] [--env KEY=VALUE] [--transport tmux|app-server]
 #
 # If path is omitted, reads from saved meta.json (previous agent-down).
 # If --fresh is not set, resume-id is required for strict resume (no silent fallback).
@@ -83,7 +83,7 @@ AUTH_HEADER=""
 
 usage() {
   cat <<'USAGE'
-Usage: agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"] [--transport tmux|app-server]
+Usage: agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"] [--env KEY=VALUE] [--transport tmux|app-server]
 
   name         tmux session name / agent name
   path         working directory (optional if previously saved)
@@ -94,9 +94,11 @@ Usage: agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--a
   --allow-shared-workspace allow launching when another agent already uses the same path
   --model      model name passed to claude/codex at startup
   --extra-args additional raw startup args passed to claude/codex
+  --env KEY=VALUE  persist a launch environment override (repeatable); ls lists names only
   --transport  tmux (default) runs the agent in a tmux pane; app-server (codex only) runs a
-               detached host driving `codex app-server` and delivers messages as real turns
-               (state dir: host.sock, host.pid, host.log). Defaults to the transport saved
+               host driving `codex app-server` and delivers messages as real turns. Linux uses a systemd user
+               service with linger; without it the host runs detached, as on macOS.
+               State files: host.sock, host.pid, host.log. Defaults to the transport saved
                in meta.json. Stop with `agentchat down <name>`.
 USAGE
 }
@@ -446,6 +448,7 @@ AGENT_PATH=""
 TYPE=""
 MODEL=""
 EXTRA_ARGS=""
+ENV_OVERRIDES=()
 EXPLICIT_RESUME_ID=""
 TRANSPORT=""
 
@@ -477,6 +480,14 @@ while [ $# -gt 0 ]; do
         exit 1
       fi
       MODEL="$2"
+      shift 2
+      ;;
+    --env)
+      if [ "$#" -lt 2 ] || ! [[ "$2" =~ ^[A-Za-z_][A-Za-z_0-9]*= ]]; then
+        echo "Error: --env requires KEY=VALUE with a valid variable name." >&2
+        exit 1
+      fi
+      ENV_OVERRIDES+=("$2")
       shift 2
       ;;
     --extra-args)
@@ -554,6 +565,10 @@ if [ -f "$META_FILE" ]; then
   SAVED_STATE_DIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('stateDir',''))" 2>/dev/null || true)
   SAVED_TRANSPORT=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('transport',''))" 2>/dev/null || true)
 fi
+
+LAUNCH_META="$BASE_DIR/lib/agent-launch.py"
+AGENT_ENV_JSON="$(printf '%s\0' ${ENV_OVERRIDES[@]+"${ENV_OVERRIDES[@]}"} | python3 "$LAUNCH_META" environment "$META_FILE")"
+AGENT_CODEX_HOME="$(AGENT_ENV_JSON="$AGENT_ENV_JSON" python3 -c 'import json, os; print(json.loads(os.environ["AGENT_ENV_JSON"]).get("CODEX_HOME", os.environ.get("CODEX_HOME")) or os.path.expanduser("~/.codex"))')"
 
 # Apply defaults from meta
 [ -z "$AGENT_PATH" ] && AGENT_PATH="$SAVED_PATH"
@@ -765,7 +780,7 @@ is_valid_uuid() {
 
 codex_session_file_for_id() {
   local sid="$1"
-  local sessions_dir="$HOME/.codex/sessions"
+  local sessions_dir="$AGENT_CODEX_HOME/sessions"
   [ -n "$sid" ] || return 1
   [ -d "$sessions_dir" ] || return 1
   find "$sessions_dir" -type f -name "*${sid}*.jsonl" 2>/dev/null | sort -r | head -1
@@ -923,7 +938,7 @@ capture_resume_id_from_claude_files() {
 capture_resume_id_from_codex_files() {
   local baseline_file="${1:-}"
   local sessions_dir sid
-  sessions_dir="$HOME/.codex/sessions"
+  sessions_dir="$AGENT_CODEX_HOME/sessions"
   [ -d "$sessions_dir" ] || return 1
   sid=$(SESSIONS_DIR="$sessions_dir" BASELINE_FILE="$baseline_file" AGENT_PATH_EXPECTED="$AGENT_PATH" AGENT_NAME_EXPECTED="$NAME" python3 - <<'PY' 2>/dev/null || true
 import os
@@ -1015,7 +1030,7 @@ PY
 snapshot_codex_session_ids() {
   local out_file="$1"
   local sessions_dir
-  sessions_dir="$HOME/.codex/sessions"
+  sessions_dir="$AGENT_CODEX_HOME/sessions"
   if [ ! -d "$sessions_dir" ]; then
     : > "$out_file"
     return 0
@@ -1243,7 +1258,7 @@ ensure_codex_project_trust() {
 
   local status
   status="$(
-    CODEX_CONFIG="$HOME/.codex/config.toml" AGENT_PATH="$AGENT_PATH" python3 - <<'PY'
+    CODEX_CONFIG="$AGENT_CODEX_HOME/config.toml" AGENT_PATH="$AGENT_PATH" python3 - <<'PY'
 import os
 import pathlib
 import re
@@ -1364,6 +1379,104 @@ capture_guard_matches() {
   [ "$token_now" = "$CAPTURE_GUARD_TOKEN" ]
 }
 
+# Serialize local up/down, including changes to systemd enablement.
+HOST_STATE_DIR="${SAVED_STATE_DIR:-${AGENTCHAT_HOMEDIR:-$HOME/.agentchat}/agents/agent_${NAME}/state}"
+HOST_UNIT_FILE="$HOST_STATE_DIR/host.unit"
+if [[ "$OSTYPE" == linux* ]] && { [ "$TRANSPORT" = "app-server" ] || [ -e "$AGENT_DATA/host-control.lock" ]; }; then
+  mkdir -p "$AGENT_DATA"
+  exec 8>"$AGENT_DATA/host-control.lock"
+  flock -x 8
+fi
+
+# ── App-server host paths (transport app-server) ─────────────────────
+HOST_SOCKET="$HOST_STATE_DIR/host.sock"
+HOST_PID_FILE="$HOST_STATE_DIR/host.pid"
+HOST_LOG="$HOST_STATE_DIR/host.log"
+HOST_CONFIG="$HOST_STATE_DIR/host.json"
+
+# host_ctl '<json request>' -> prints the host's JSON reply; fails when no host answers.
+host_ctl() {
+  [ -S "$HOST_SOCKET" ] || return 1
+  python3 - "$HOST_SOCKET" "$1" <<'PY'
+import socket
+import sys
+
+path, payload = sys.argv[1], sys.argv[2]
+buf = b""
+try:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(5)
+    sock.connect(path)
+    sock.sendall(payload.encode("utf-8") + b"\n")
+    while b"\n" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    sock.close()
+except OSError:
+    raise SystemExit(1)
+line = buf.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+if not line:
+    raise SystemExit(1)
+print(line)
+PY
+}
+
+host_status_field() {
+  local field="$1" payload
+  payload="$(host_ctl '{"op":"status"}' 2>/dev/null)" || return 1
+  FIELD="$field" PAYLOAD="$payload" python3 - <<'PY' 2>/dev/null
+import json
+import os
+value = json.loads(os.environ["PAYLOAD"]).get(os.environ["FIELD"])
+print("" if value is None else value)
+PY
+}
+
+user_manager_available() {
+  [ "$(loginctl show-user "$(id -un)" --property=Linger --value 2>/dev/null)" = yes ] &&
+    systemctl --user show --property=Version --value >/dev/null 2>&1
+}
+
+# ── Check existing session ───────────────────────────────────────────
+if [ "$TRANSPORT" = "app-server" ]; then
+  if tmux has-session -t "$TMUX_TARGET" 2>/dev/null; then
+    echo "Error: tmux session '$NAME' is running; two runtimes must not drive the same Codex thread." >&2
+    echo "Stop it first: agentchat down $NAME" >&2
+    exit 1
+  fi
+  if host_ctl '{"op":"status"}' >/dev/null 2>&1; then
+    if [ -n "${ENV_OVERRIDES[0]+set}" ]; then
+      echo "Stop '$NAME' before changing its launch environment." >&2
+      exit 1
+    fi
+    echo "App-server host for '$NAME' is already running (state: $(host_status_field state || echo unknown), socket: $HOST_SOCKET)."
+    echo "  Log: $HOST_LOG"
+    exit 0
+  fi
+  if [[ "$OSTYPE" == linux* ]] && [ -s "$HOST_UNIT_FILE" ]; then
+    if [ -n "${ENV_OVERRIDES[0]+set}" ]; then
+      echo "Stop '$NAME' before changing its launch environment." >&2
+      exit 1
+    fi
+    host_unit="$(cat "$HOST_UNIT_FILE")"
+    if ! user_manager_available; then
+      echo "Cannot contact a lingering user manager for $host_unit. Run: loginctl enable-linger $(id -un), then check the user bus." >&2
+      exit 1
+    fi
+    if systemctl --user is-failed --quiet "$host_unit"; then systemctl --user reset-failed "$host_unit"; fi
+    systemctl --user daemon-reload
+    systemctl --user enable --now "$host_unit"
+    echo "App-server host for '$NAME' is starting under $host_unit (log: $HOST_LOG)."
+    exit 0
+  fi
+elif [ -s "$HOST_UNIT_FILE" ] || [ -s "$AGENT_DATA/host-autostart" ] || host_ctl '{"op":"status"}' >/dev/null 2>&1; then
+  echo "Error: an app-server host for '$NAME' is running (socket: $HOST_SOCKET)." >&2
+  echo "Stop it first: agentchat down $NAME" >&2
+  exit 1
+fi
+
 if [ -n "$EXPLICIT_RESUME_ID" ]; then
   mkdir -p "$AGENT_DATA"
   echo "$EXPLICIT_RESUME_ID" > "$RESUME_FILE"
@@ -1418,71 +1531,11 @@ if [ "$TYPE" = "codex" ] && [ "$FRESH" = false ]; then
   fi
 fi
 
-# ── App-server host paths (transport app-server) ─────────────────────
-HOST_STATE_DIR="${SAVED_STATE_DIR:-${AGENTCHAT_HOMEDIR:-$HOME/.agentchat}/agents/agent_${NAME}/state}"
-HOST_SOCKET="$HOST_STATE_DIR/host.sock"
-HOST_PID_FILE="$HOST_STATE_DIR/host.pid"
-HOST_LOG="$HOST_STATE_DIR/host.log"
-HOST_CONFIG="$HOST_STATE_DIR/host.json"
-
-# host_ctl '<json request>' -> prints the host's JSON reply; fails when no host answers.
-host_ctl() {
-  [ -S "$HOST_SOCKET" ] || return 1
-  python3 - "$HOST_SOCKET" "$1" <<'PY'
-import socket
-import sys
-
-path, payload = sys.argv[1], sys.argv[2]
-buf = b""
-try:
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(5)
-    sock.connect(path)
-    sock.sendall(payload.encode("utf-8") + b"\n")
-    while b"\n" not in buf:
-        chunk = sock.recv(65536)
-        if not chunk:
-            break
-        buf += chunk
-    sock.close()
-except OSError:
-    raise SystemExit(1)
-line = buf.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
-if not line:
-    raise SystemExit(1)
-print(line)
-PY
-}
-
-host_status_field() {
-  local field="$1" payload
-  payload="$(host_ctl '{"op":"status"}' 2>/dev/null)" || return 1
-  FIELD="$field" PAYLOAD="$payload" python3 - <<'PY' 2>/dev/null
-import json
-import os
-value = json.loads(os.environ["PAYLOAD"]).get(os.environ["FIELD"])
-print("" if value is None else value)
-PY
-}
-
-# ── Check existing session ───────────────────────────────────────────
-if [ "$TRANSPORT" = "app-server" ]; then
-  if tmux has-session -t "$TMUX_TARGET" 2>/dev/null; then
-    echo "Error: tmux session '$NAME' is running; two runtimes must not drive the same Codex thread." >&2
-    echo "Stop it first: agentchat down $NAME" >&2
+if tmux has-session -t "$TMUX_TARGET" 2>/dev/null; then
+  if [ -n "${ENV_OVERRIDES[0]+set}" ]; then
+    echo "Stop '$NAME' before changing its launch environment." >&2
     exit 1
   fi
-  if host_ctl '{"op":"status"}' >/dev/null 2>&1; then
-    echo "App-server host for '$NAME' is already running (state: $(host_status_field state || echo unknown), socket: $HOST_SOCKET)."
-    echo "  Log: $HOST_LOG"
-    exit 0
-  fi
-elif host_ctl '{"op":"status"}' >/dev/null 2>&1; then
-  echo "Error: an app-server host for '$NAME' is running (socket: $HOST_SOCKET)." >&2
-  echo "Stop it first: agentchat down $NAME" >&2
-  exit 1
-fi
-if tmux has-session -t "$TMUX_TARGET" 2>/dev/null; then
   # Keep backend online mapping fresh even when session was started outside agent-up.
   register_backend_agent
   if [ "$ATTACH" = true ]; then
@@ -1679,9 +1732,9 @@ launch_app_server_host() {
   [ "$FRESH" = true ] && fresh_flag="1"
   (
     umask 077
-    HOST_CONFIG="$HOST_CONFIG" NAME="$NAME" AGENT_PATH="$AGENT_PATH" HOST_STATE_DIR="$HOST_STATE_DIR" \
+    AGENT_ENV_JSON="$AGENT_ENV_JSON" HOST_CONFIG="$HOST_CONFIG" NAME="$NAME" AGENT_PATH="$AGENT_PATH" HOST_STATE_DIR="$HOST_STATE_DIR" \
       RESUME_FILE="$RESUME_FILE" FRESH_FLAG="$fresh_flag" INIT_PROMPT="$INIT_PROMPT" MODEL="$MODEL" \
-      CODEX_BIN="$codex_bin" BACKEND_URL="$BACKEND_URL" SERVER_ID="$SERVER_ID" \
+      CODEX_BIN="$(command -v "$codex_bin")" NODE_BIN="$(command -v node)" BACKEND_URL="$BACKEND_URL" SERVER_ID="$SERVER_ID" \
       python3 - "${host_args[@]}" <<'PY'
 import json
 import os
@@ -1693,7 +1746,9 @@ config = {
     "workdir": os.environ["AGENT_PATH"],
     "stateDir": os.environ["HOST_STATE_DIR"],
     "resumeIdFile": os.environ["RESUME_FILE"],
+    "envKeys": list(json.loads(os.environ["AGENT_ENV_JSON"])),
     "fresh": fresh,
+    "nodeCommand": os.environ["NODE_BIN"],
     "initPrompt": os.environ.get("INIT_PROMPT", "") if fresh else None,
     "model": os.environ.get("MODEL", "") or None,
     "codexCommand": os.environ.get("CODEX_BIN", "") or "codex",
@@ -1701,6 +1756,12 @@ config = {
     "backendUrl": os.environ.get("BACKEND_URL", ""),
     "server": os.environ.get("SERVER_ID", "") or None,
 }
+if fresh:
+    try:
+        with open(config["resumeIdFile"]) as previous:
+            config["previousResumeId"] = previous.read().strip()
+    except FileNotFoundError:
+        config["previousResumeId"] = None
 path = os.environ["HOST_CONFIG"]
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as handle:
@@ -1710,16 +1771,31 @@ os.chmod(tmp, 0o600)
 os.replace(tmp, path)
 PY
   )
+  # Retire the previous release's opt-in while its control lock is held.
+  if [ -e "$AGENT_DATA/host-autostart" ]; then : > "$AGENT_DATA/host-autostart"; fi
   rm -f "$HOST_PID_FILE"
   touch "$HOST_LOG"
   chmod 600 "$HOST_LOG" 2>/dev/null || true
   echo "Starting app-server host for '$NAME' (log: $HOST_LOG)..."
-  if have_cmd setsid; then
-    setsid nohup node "$host_script" --config "$HOST_CONFIG" >>"$HOST_LOG" 2>&1 </dev/null &
+  local launcher_pid="" instance unit=""
+  if [[ "$OSTYPE" == linux* ]] && user_manager_available; then
+    instance="$(systemd-escape -- "$NAME")"
+    unit="agentchat-host@${instance}.service"
+    python3 "$BASE_DIR/scripts/configure-host-service.py" "$instance" "$META_FILE" "$HOST_STATE_DIR"
+    systemctl --user daemon-reload
+    # enable can succeed even if starting fails. Keep ownership until disable --now succeeds.
+    printf '%s\n' "$unit" > "$HOST_UNIT_FILE.tmp"
+    mv -f "$HOST_UNIT_FILE.tmp" "$HOST_UNIT_FILE"
+    systemctl --user enable --now "$unit"
   else
-    nohup node "$host_script" --config "$HOST_CONFIG" >>"$HOST_LOG" 2>&1 </dev/null &
+    local detach=(nohup)
+    if [[ "$OSTYPE" == linux* ]]; then
+      echo "Warning: user systemd or linger unavailable; starting detached. Run: loginctl enable-linger $(id -un), then check the user bus." >&2
+    fi
+    if have_cmd setsid; then detach=(setsid nohup); fi
+    "${detach[@]}" python3 "$LAUNCH_META" exec-host "$META_FILE" "$(command -v node)" "$host_script" --config "$HOST_CONFIG" 8>&- >>"$HOST_LOG" 2>&1 </dev/null &
+    launcher_pid=$!
   fi
-  local launcher_pid=$!
   local timeout_raw="${AGENT_HOST_READY_TIMEOUT:-90}" timeout i state host_pid dead_checks=0
   if [[ "$timeout_raw" =~ ^[0-9]+$ ]]; then timeout="$timeout_raw"; else timeout=90; fi
   for ((i = 0; i < timeout * 2; i++)); do
@@ -1733,7 +1809,7 @@ PY
     esac
     host_pid="$(cat "$HOST_PID_FILE" 2>/dev/null || true)"
     # setsid may fork, so the launcher pid can vanish before the host writes host.pid.
-    if ! kill -0 "$launcher_pid" 2>/dev/null && { [ -z "$host_pid" ] || ! kill -0 "$host_pid" 2>/dev/null; }; then
+    if [ -n "$launcher_pid" ] && ! kill -0 "$launcher_pid" 2>/dev/null && { [ -z "$host_pid" ] || ! kill -0 "$host_pid" 2>/dev/null; }; then
       dead_checks=$((dead_checks + 1))
       if [ "$dead_checks" -ge 6 ]; then
         echo "Error: app-server host for '$NAME' exited during startup. Last log lines:" >&2
@@ -1745,7 +1821,11 @@ PY
     fi
     sleep 0.5
   done
-  echo "Warning: host for '$NAME' is not ready after ${timeout}s; it keeps retrying in the background (see $HOST_LOG)." >&2
+  if [ -n "$unit" ] && systemctl --user is-failed --quiet "$unit"; then
+    echo "Error: $unit failed during startup. See $HOST_LOG." >&2
+    return 1
+  fi
+  echo "Warning: host for '$NAME' is not ready after ${timeout}s. See $HOST_LOG." >&2
 }
 
 # ── Save meta ─────────────────────────────────────────────────────────
@@ -1760,68 +1840,19 @@ SCOPE_UNIT_META=""
 if [ "$AGENT_SCOPE_ENABLE" = "1" ] && have_cmd systemd-run && [ "$TRANSPORT" = "tmux" ]; then
   SCOPE_UNIT_META="$(scope_unit_for_agent "$NAME")"
 fi
-if [ -f "$META_FILE" ]; then
-  # Update lastUp
-  META_FILE="$META_FILE" AGENT_PATH="$AGENT_PATH" TYPE="$TYPE" MODEL="$MODEL" EXTRA_ARGS="$EXTRA_ARGS" SESSION_ID="$SESSION_ID" NOW="$NOW" \
-    TRANSPORT="$TRANSPORT" AGENT_SCOPE_ENABLE="$AGENT_SCOPE_ENABLE" SCOPE_UNIT_META="$SCOPE_UNIT_META" \
-    AGENT_SCOPE_MEMORY_HIGH_MB="$AGENT_SCOPE_MEMORY_HIGH_MB" AGENT_SCOPE_MEMORY_MAX_MB="$AGENT_SCOPE_MEMORY_MAX_MB" AGENT_SCOPE_MEMORY_SWAP_MAX_MB="$AGENT_SCOPE_MEMORY_SWAP_MAX_MB" \
-    python3 - <<'PY'
-import json
-import os
-
-meta_file = os.environ["META_FILE"]
-with open(meta_file) as f:
-    data = json.load(f)
-data["path"] = os.environ["AGENT_PATH"]
-data["type"] = os.environ["TYPE"]
-data["model"] = os.environ["MODEL"]
-data["extraArgs"] = os.environ["EXTRA_ARGS"]
-data["sessionId"] = os.environ["SESSION_ID"]
-data["transport"] = os.environ.get("TRANSPORT", "tmux")
-data["lastUp"] = os.environ["NOW"]
-data["scopeEnabled"] = os.environ.get("AGENT_SCOPE_ENABLE", "0") == "1"
-data["scopeUnit"] = os.environ.get("SCOPE_UNIT_META", "")
-data["scopeMemoryHighMB"] = int(os.environ.get("AGENT_SCOPE_MEMORY_HIGH_MB", "0") or 0)
-data["scopeMemoryMaxMB"] = int(os.environ.get("AGENT_SCOPE_MEMORY_MAX_MB", "0") or 0)
-data["scopeMemorySwapMaxMB"] = int(os.environ.get("AGENT_SCOPE_MEMORY_SWAP_MAX_MB", "0") or 0)
-with open(meta_file, "w") as f:
-    json.dump(data, f, indent=2)
-PY
-else
-  # Create new meta
-  META_FILE="$META_FILE" NAME="$NAME" AGENT_PATH="$AGENT_PATH" TYPE="$TYPE" MODEL="$MODEL" EXTRA_ARGS="$EXTRA_ARGS" SESSION_ID="$SESSION_ID" NOW="$NOW" \
-    TRANSPORT="$TRANSPORT" AGENT_SCOPE_ENABLE="$AGENT_SCOPE_ENABLE" SCOPE_UNIT_META="$SCOPE_UNIT_META" \
-    AGENT_SCOPE_MEMORY_HIGH_MB="$AGENT_SCOPE_MEMORY_HIGH_MB" AGENT_SCOPE_MEMORY_MAX_MB="$AGENT_SCOPE_MEMORY_MAX_MB" AGENT_SCOPE_MEMORY_SWAP_MAX_MB="$AGENT_SCOPE_MEMORY_SWAP_MAX_MB" \
-    python3 - <<'PY'
-import json
-import os
-
-data = {
-    "name": os.environ["NAME"],
-    "path": os.environ["AGENT_PATH"],
-    "type": os.environ["TYPE"],
-    "model": os.environ["MODEL"],
-    "extraArgs": os.environ["EXTRA_ARGS"],
-    "sessionId": os.environ["SESSION_ID"],
-    "transport": os.environ.get("TRANSPORT", "tmux"),
-    "scopeEnabled": os.environ.get("AGENT_SCOPE_ENABLE", "0") == "1",
-    "scopeUnit": os.environ.get("SCOPE_UNIT_META", ""),
-    "scopeMemoryHighMB": int(os.environ.get("AGENT_SCOPE_MEMORY_HIGH_MB", "0") or 0),
-    "scopeMemoryMaxMB": int(os.environ.get("AGENT_SCOPE_MEMORY_MAX_MB", "0") or 0),
-    "scopeMemorySwapMaxMB": int(os.environ.get("AGENT_SCOPE_MEMORY_SWAP_MAX_MB", "0") or 0),
-    "createdAt": os.environ["NOW"],
-    "lastUp": os.environ["NOW"],
-}
-with open(os.environ["META_FILE"], "w") as f:
-    json.dump(data, f, indent=2)
-PY
-fi
+AGENT_ENV_JSON="$AGENT_ENV_JSON" NAME="$NAME" NOW="$NOW" AGENT_PATH="$AGENT_PATH" TYPE="$TYPE" \
+  MODEL="$MODEL" EXTRA_ARGS="$EXTRA_ARGS" SESSION_ID="$SESSION_ID" \
+  AGENT_SCOPE_ENABLE="$AGENT_SCOPE_ENABLE" SCOPE_UNIT_META="$SCOPE_UNIT_META" \
+  AGENT_SCOPE_MEMORY_HIGH_MB="$AGENT_SCOPE_MEMORY_HIGH_MB" AGENT_SCOPE_MEMORY_MAX_MB="$AGENT_SCOPE_MEMORY_MAX_MB" \
+  AGENT_SCOPE_MEMORY_SWAP_MAX_MB="$AGENT_SCOPE_MEMORY_SWAP_MAX_MB" \
+  LAUNCH_TRANSPORT="$TRANSPORT" LAUNCH_STATE_DIR="$HOST_STATE_DIR" \
+  python3 "$LAUNCH_META" save "$META_FILE"
 
 # ── Build init prompt for fresh starts ────────────────────────────────
 INIT_PROMPT="Your name is ${NAME}. You have an MCP tool server called '${MCP_SERVER_NAME}' for communicating with other agents and humans. Key tools: check_inbox() to read messages, send_message(to, summary, full) to DM, post(group, summary, full, mentions) for group messages, whoami() to see your identity and available agents/groups. Check your inbox now to see if there are any messages for you."
 CLAUDE_MODE_GUARD="Critical runtime rule: do not enter Plan mode or Select mode in this multi-agent tmux environment, because interactive mode switching cannot be completed. Stay in default mode and continue execution directly. Save this rule in memory and follow it for the whole session."
 
-# ── App-server transport: detached host instead of a tmux pane ───────
+# ── App-server transport ───────
 if [ "$TRANSPORT" = "app-server" ]; then
   launch_app_server_host
   post_lifecycle "Agent '$NAME' started (codex, app-server) on ${SERVER_ID:-local}" "Agent '$NAME' (codex, app-server host) started in $AGENT_PATH on ${SERVER_ID:-local}"
@@ -1912,6 +1943,7 @@ elif [ -n "$RUNTIME_DIR" ]; then
   write_launch_env "AGENT_CHAT_RUNTIME_DIR" "$RUNTIME_DIR"
 fi
 write_launch_env_from_env "AGENTCHAT_HOMEDIR"
+python3 "$LAUNCH_META" shell "$META_FILE" >> "$LAUNCH_ENV_FILE"
 
 # ── Wait for shell ready in tmux pane ─────────────────────────────────
 # On macOS, zsh startup can be slow (plugins, etc.).  If we send keys

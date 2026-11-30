@@ -13,7 +13,6 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'fs';
-import { readFile as readFileAsync } from 'fs/promises';
 import { execFile, execSync, spawn } from 'child_process';
 import path from 'path';
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
@@ -22,12 +21,10 @@ import { promisify } from 'util';
 import os from 'os';
 
 import { BLOCK_PATTERNS as LOCAL_BLOCK_PATTERNS, BLOCK_TIER_HARD, BLOCK_TIER_SOFT, BLOCK_TIER_TRANSIENT } from './lib/blocked-patterns.js';
-import { createAlertStore, RECOVERY_MAP as ALERT_RECOVERY_MAP } from './lib/alert-store.js';
 import {
   authorizeAgentCredential as authorizeAgentCredentialAdapter,
   buildAgentTokenReadiness as buildAgentTokenReadinessAdapter,
   buildServerCredentialReadiness as buildServerCredentialReadinessAdapter,
-  checkAgentToken as checkAgentTokenAdapter,
   createApiAuthMiddleware,
   createRequireAgentToken,
   createRequireBearer,
@@ -80,9 +77,6 @@ const LOCALHOST_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const LOCAL_SERVER_ID = resolveLocalServerId();
 const RECORD_LOCAL_SERVER = normalizeBoolean(process.env.AGENT_CHAT_RECORD_LOCAL_SERVER) === true;
 const LOCAL_GIT_VERSION = (() => { try { return execSync('git rev-parse --short HEAD', { encoding: 'utf-8', timeout: 5000 }).trim(); } catch { return null; } })();
-const USER_UID = (typeof process.getuid === 'function') ? process.getuid() : null;
-const USER_RUNTIME_DIR = Number.isFinite(USER_UID) ? `/run/user/${USER_UID}` : null;
-const USER_DBUS_SESSION_BUS = USER_RUNTIME_DIR ? `unix:path=${USER_RUNTIME_DIR}/bus` : null;
 const CORS_ALLOWED_ORIGIN = (process.env.FRP_API_ORIGIN || 'https://agentchat.example.com').trim();
 const HEARTBEAT_TTL_MS = Number.parseInt(process.env.AGENT_HEARTBEAT_TTL_MS || '90000', 10);
 // Agents driven by a per-agent `codex app-server` host instead of a tmux pane. Their
@@ -91,9 +85,6 @@ const HOST_TRANSPORT = 'codex-app-server';
 const HOST_HEARTBEAT_TTL_MS = Number.parseInt(process.env.AGENT_HOST_HEARTBEAT_TTL_MS || String(HEARTBEAT_TTL_MS), 10);
 const SERVER_SWEEP_INTERVAL_MS = Number.parseInt(process.env.AGENT_SERVER_SWEEP_INTERVAL_MS || '15000', 10);
 const HUMAN_SUMMARY_LIMIT = Number.parseInt(process.env.HUMAN_SUMMARY_LIMIT || '50', 10);
-const RULE_PUSH_ACK_TIMEOUT_MS = Number.parseInt(process.env.AGENT_RULE_PUSH_ACK_TIMEOUT_MS || '90000', 10);
-const RULE_REPLY_TIMEOUT_MS = Number.parseInt(process.env.AGENT_RULE_REPLY_TIMEOUT_MS || '180000', 10);
-const RULE_SWEEP_INTERVAL_MS = Number.parseInt(process.env.AGENT_RULE_SWEEP_INTERVAL_MS || '15000', 10);
 const IDLE_THRESHOLD_MS = Number.parseInt(process.env.AGENT_IDLE_THRESHOLD_MS || '20000', 10);
 const IDLE_THRESHOLD_SEC = Math.max(1, Math.floor((IDLE_THRESHOLD_MS + 999) / 1000));
 const MCP_HEARTBEAT_AUTHORITY_WINDOW_MS = 90_000;
@@ -102,22 +93,6 @@ const LOCAL_ACTIVITY_CAPTURE_BUDGET_RAW = Number.parseInt(process.env.AGENT_LOCA
 const LOCAL_ACTIVITY_CAPTURE_BUDGET = Number.isFinite(LOCAL_ACTIVITY_CAPTURE_BUDGET_RAW)
   ? Math.max(0, LOCAL_ACTIVITY_CAPTURE_BUDGET_RAW)
   : 0;
-const SWAP_SWEEP_INTERVAL_MS = Number.parseInt(process.env.AGENT_SWAP_SWEEP_INTERVAL_MS || '5000', 10);
-const SWAP_ALERT_THRESHOLD_PCT_RAW = Number.parseFloat(process.env.AGENT_SWAP_ALERT_THRESHOLD_PCT || '80');
-const SWAP_ALERT_THRESHOLD_PCT = Number.isFinite(SWAP_ALERT_THRESHOLD_PCT_RAW)
-  ? Math.min(99.9, Math.max(1, SWAP_ALERT_THRESHOLD_PCT_RAW))
-  : 80;
-const SWAP_ALERT_CLEAR_PCT_RAW = Number.parseFloat(process.env.AGENT_SWAP_ALERT_CLEAR_PCT || String(Math.max(1, SWAP_ALERT_THRESHOLD_PCT - 5)));
-const SWAP_ALERT_CLEAR_PCT = Number.isFinite(SWAP_ALERT_CLEAR_PCT_RAW)
-  ? Math.max(0, Math.min(SWAP_ALERT_THRESHOLD_PCT - 0.1, SWAP_ALERT_CLEAR_PCT_RAW))
-  : Math.max(0, SWAP_ALERT_THRESHOLD_PCT - 5);
-const AGENT_SCOPE_MONITOR_ENABLED = (process.env.AGENT_SCOPE_MONITOR_ENABLED || 'true').trim().toLowerCase() !== 'false';
-const AGENT_SCOPE_SWEEP_INTERVAL_MS = Number.parseInt(process.env.AGENT_SCOPE_SWEEP_INTERVAL_MS || '5000', 10);
-const AGENT_SCOPE_ALERT_COOLDOWN_MS = Number.parseInt(process.env.AGENT_SCOPE_ALERT_COOLDOWN_MS || '60000', 10);
-const AGENT_SCOPE_ALERT_CLEAR_RATIO_RAW = Number.parseFloat(process.env.AGENT_SCOPE_ALERT_CLEAR_RATIO || '0.85');
-const AGENT_SCOPE_ALERT_CLEAR_RATIO = Number.isFinite(AGENT_SCOPE_ALERT_CLEAR_RATIO_RAW)
-  ? Math.min(0.99, Math.max(0.1, AGENT_SCOPE_ALERT_CLEAR_RATIO_RAW))
-  : 0.85;
 const OFFLINE_CATCHUP_LIST_LIMIT = Number.parseInt(process.env.OFFLINE_CATCHUP_LIST_LIMIT || '50', 10);
 const MESSAGE_ATTACHMENT_MAX_ITEMS = Number.parseInt(process.env.MESSAGE_ATTACHMENT_MAX_ITEMS || '8', 10);
 const MESSAGE_ATTACHMENT_MAX_BYTES = Number.parseInt(process.env.MESSAGE_ATTACHMENT_MAX_BYTES || String(20 * 1024 * 1024), 10);
@@ -127,9 +102,6 @@ const JSON_WRITE_BATCH_WINDOW_MS_RAW = Number.parseInt(process.env.AGENT_JSON_WR
 const JSON_WRITE_BATCH_WINDOW_MS = Number.isFinite(JSON_WRITE_BATCH_WINDOW_MS_RAW)
   ? Math.max(0, JSON_WRITE_BATCH_WINDOW_MS_RAW)
   : 1000;
-const UNEXPECTED_OFFLINE_ALERT_THROTTLE_MS = Number.parseInt(process.env.UNEXPECTED_OFFLINE_ALERT_THROTTLE_MS || '120000', 10);
-const AGENT_TMUX_MISSING_ALERT_GRACE_MS = Number.parseInt(process.env.AGENT_TMUX_MISSING_ALERT_GRACE_MS || '15000', 10);
-const AGENT_TMUX_MISSING_ALERT_MAX_AGE_MS = Number.parseInt(process.env.AGENT_TMUX_MISSING_ALERT_MAX_AGE_MS || '900000', 10);
 const AGENT_COMPACT_SUMMARY_MAX = Number.parseInt(process.env.AGENT_COMPACT_SUMMARY_MAX || '180', 10);
 const AGENT_COMPACT_RUNTIME_DEDUPE_MS = Number.parseInt(process.env.AGENT_COMPACT_RUNTIME_DEDUPE_MS || '120000', 10);
 const BACKEND_STARTUP_OPTIONAL_ENV = [
@@ -196,9 +168,6 @@ function loadAgentTokens() {
     allAgentHomeRoots,
     mode: AGENT_TOKEN_MODE,
   });
-}
-function checkAgentToken(agentName, req) {
-  return checkAgentTokenAdapter(agentName, req, { agentTokens });
 }
 function buildAgentTokenReadiness() {
   return buildAgentTokenReadinessAdapter({
@@ -974,35 +943,17 @@ const unreadMessageIndex = {
 const cursors = loadJsonSync('cursors.json', {});
 const servers = loadJsonSync('servers.json', {});
 const agentRuntime = loadJsonSync('agent_runtime.json', {});
-const frameworkPresets = loadJsonSync('framework-presets.json', []);
-function saveFrameworkPresets() { return saveJson('framework-presets.json', frameworkPresets); }
-const alertStoreData = loadJsonSync('alerts.json', []);
-const alertStore = createAlertStore({
-  initialData: alertStoreData,
-  save: (data) => saveJson('alerts.json', data),
-  emitEvent: (eventName, alert) => broadcastSSE(eventName, alert),
-});
 const localActivitySweepState = loadJsonSync('local_activity_sweep.json', { selectionCursor: 0 });
 let msgCounter = loadJsonSync('.msg_counter', 0);
 const localActivityState = new Map(); // agent -> { lastHash, lastChangeSec, burstStartSec, burstLastSec }
-const localTmuxMissingState = new Map(); // agent -> { since:number, alerted:boolean }
 const localCompactState = new Map(); // agent -> marker
 const localRuntimeSignalDigest = new Map(); // agent -> digest of blocked/mcp/workspace
 let localActivitySweepRunning = false;
-let localSwapSweepRunning = false;
-let agentScopeSweepRunning = false;
 const SYSTEM_INFO_LOG = dataPath('system-info.jsonl');
 const AUDIT_LOG = dataPath('audit.jsonl');
 const MESSAGE_ARCHIVE_LOG = dataPath('messages-archive.jsonl');
 const DELIVERY_EVENT_LOG = dataPath('message-delivery-events.jsonl');
 const pendingHumanTargetCache = new Map(); // agent -> { hasPendingHuman, targets }
-const swapAlertState = {
-  active: false,
-  lastPct: 0,
-  lastAlertAt: 0,
-};
-// scopePressureState tracks the high/low state for resource alerts (state-based, not just cooldown)
-const scopePressureState = new Map(); // agent -> { high:bool }
 let localMcpSessionCacheAt = 0;
 
 function messageCounterFromId(id) {
@@ -1343,7 +1294,6 @@ for (const [agentName, runtime] of Object.entries(agentRuntime)) {
     : (runtime.mcpPresent === false ? false : null);
   runtime.mcpMissingSince = Number(runtime.mcpMissingSince) || null;
   runtime.mcpHeartbeatAt = Number(runtime.mcpHeartbeatAt) || null;
-  if (!runtime.rules || typeof runtime.rules !== 'object') runtime.rules = {};
 }
 localActivitySweepState.selectionCursor = Math.max(0, Number(localActivitySweepState.selectionCursor) || 0);
 
@@ -1522,24 +1472,6 @@ function isManualDownReason(reason) {
     || text.startsWith('server-maintenance:');
 }
 
-function maybeEmitUnexpectedOfflineAlert(agentName, reason, context = {}) {
-  if (!agentName) return;
-  if (isManualDownReason(reason)) return;
-  const lines = [
-    `Agent: ${agentName}`,
-    `Reason: ${reason || 'unknown'}`,
-    `Server: ${context.server || 'local'}`,
-    'This looks like an unexpected shutdown/crash. Please intervene manually.',
-  ];
-  if (context.detail) lines.push(`Detail: ${context.detail}`);
-  const result = notificationRouter.emit('agent_offline', {
-    agentName, reason: reason || 'unknown',
-    summary: `Agent '${agentName}' went offline unexpectedly`,
-    full: lines.join('\n'),
-  });
-  if (!result.accepted) return;
-}
-
 function ensureInfoGroup() {
   if (groups.info) return true;
   groups.info = { name: 'info', members: [], createdAt: Date.now() };
@@ -1572,151 +1504,9 @@ function appendSystemInfoLog(event) {
   }
 }
 
-// Severity classification for alert types
-const ALERT_SEVERITY_MAP = {
-  swap_high: 'critical', server_offline: 'critical',
-  agent_blocked: 'warning', mcp_missing: 'warning', agent_offline: 'warning',
-  resource_alert: 'warning', agent_rule: 'warning', bridge_warning: 'warning',
-  mcp_recovered: 'info', swap_clear: 'info',
-  server_takeover: 'info',
-};
-const SYSTEM_INFO_RECOVERY_DAMPENER_MS_RAW = Number.parseInt(process.env.SYSTEM_INFO_RECOVERY_DAMPENER_MS || '300000', 10);
-const SYSTEM_INFO_RECOVERY_DAMPENER_MS = Number.isFinite(SYSTEM_INFO_RECOVERY_DAMPENER_MS_RAW) && SYSTEM_INFO_RECOVERY_DAMPENER_MS_RAW > 0
-  ? SYSTEM_INFO_RECOVERY_DAMPENER_MS_RAW
-  : 0;
-const recentlyResolvedAlertKeys = new Map();
-
-const ALERT_ACTION_FIELD_KEYS = ['owner', 'assignee', 'runbook', 'impact', 'recoveryCondition', 'exitCondition', 'correlation'];
-
-function mergeAlertCorrelation(base = null, override = null) {
-  const result = {};
-  if (base && typeof base === 'object' && !Array.isArray(base)) Object.assign(result, base);
-  if (override && typeof override === 'object' && !Array.isArray(override)) Object.assign(result, override);
-  return Object.keys(result).length ? result : null;
-}
-
-function defaultAlertActionFields(alertType, opts = {}) {
-  const sourceAgent = normalizeOptionalText(opts.sourceAgent, 128);
-  const dedupeKey = normalizeOptionalText(opts.dedupeKey, 255) || alertType;
-  if (alertType === 'server_offline') {
-    const serverId = sourceAgent || String(dedupeKey || '').replace(/^server_offline:/, '') || null;
-    return {
-      owner: 'remote-runtime',
-      runbook: 'docs/runbooks/remote-server-offline.md',
-      impact: 'remote agents on this server are marked offline and direct push delivery is unavailable until the relay recovers',
-      recoveryCondition: 'the next accepted heartbeat from this server auto-resolves this alert',
-      correlation: {
-        dedupeKey,
-        serverId,
-      },
-    };
-  }
-  if (alertType === 'mcp_missing') {
-    return {
-      owner: 'agent-runtime',
-      runbook: 'docs/runbooks/mcp-missing.md',
-      impact: 'the agent cannot receive MCP tool calls until its MCP process is restored',
-      recoveryCondition: 'mcp_recovered for this agent auto-resolves this alert',
-      correlation: {
-        dedupeKey,
-        agent: sourceAgent || null,
-      },
-    };
-  }
-  if (alertType === 'agent_blocked') {
-    return {
-      owner: 'agent-runtime',
-      runbook: 'docs/runbooks/agent-blocked.md',
-      impact: 'the agent may be unable to process pending human or operator messages until the blocked state clears',
-      recoveryCondition: 'agent_recovered for this agent auto-resolves this alert',
-      correlation: {
-        dedupeKey,
-        agent: sourceAgent || null,
-      },
-    };
-  }
-  if (alertType === 'agent_rule') {
-    const parts = String(dedupeKey || '').split(':');
-    return {
-      owner: 'agent-runtime',
-      runbook: 'docs/runbooks/agent-rule.md',
-      impact: 'the agent may be violating an operator-facing response or inbox contract until the rule clears',
-      recoveryCondition: 'the rule condition becomes false and auto-resolves this alert',
-      correlation: {
-        dedupeKey,
-        agent: sourceAgent || parts[1] || null,
-        rule: parts[2] || null,
-      },
-    };
-  }
-  if (alertType === 'resource_alert') {
-    return {
-      owner: 'host-runtime',
-      runbook: 'docs/runbooks/resource-alert.md',
-      impact: 'the agent process is above its resource budget and may stall or be killed',
-      recoveryCondition: 'resource usage falls below the configured clear threshold',
-      correlation: {
-        dedupeKey,
-        agent: sourceAgent || null,
-      },
-    };
-  }
-  return {};
-}
-
-function buildAlertActionFields(alertType, opts = {}) {
-  const defaults = defaultAlertActionFields(alertType, opts);
-  const provided = {};
-  for (const key of ALERT_ACTION_FIELD_KEYS) {
-    if (opts[key] !== undefined) provided[key] = opts[key];
-  }
-  return {
-    ...defaults,
-    ...provided,
-    correlation: mergeAlertCorrelation(defaults.correlation, provided.correlation),
-  };
-}
-
-function pruneRecentlyResolvedAlertKeys(now = Date.now()) {
-  if (SYSTEM_INFO_RECOVERY_DAMPENER_MS <= 0 || recentlyResolvedAlertKeys.size === 0) return;
-  const cutoff = now - SYSTEM_INFO_RECOVERY_DAMPENER_MS;
-  for (const [key, ts] of recentlyResolvedAlertKeys) {
-    if (ts < cutoff) recentlyResolvedAlertKeys.delete(key);
-  }
-}
-
-function recordRecentlyResolvedAlertKey(dedupeKey, now = Date.now()) {
-  if (SYSTEM_INFO_RECOVERY_DAMPENER_MS <= 0) return;
-  const key = normalizeOptionalText(dedupeKey, 255);
-  if (!key) return;
-  pruneRecentlyResolvedAlertKeys(now);
-  recentlyResolvedAlertKeys.set(key, now);
-}
-
-function wasRecentlyResolvedAlertKey(dedupeKey, now = Date.now()) {
-  if (SYSTEM_INFO_RECOVERY_DAMPENER_MS <= 0) return false;
-  const key = normalizeOptionalText(dedupeKey, 255);
-  if (!key) return false;
-  pruneRecentlyResolvedAlertKeys(now);
-  const resolvedAt = recentlyResolvedAlertKeys.get(key);
-  if (Number.isFinite(resolvedAt) && (now - resolvedAt) < SYSTEM_INFO_RECOVERY_DAMPENER_MS) return true;
-  try {
-    for (const alert of alertStore.dump()) {
-      if (alert?.dedupeKey !== key || alert.status !== 'resolved') continue;
-      const durableResolvedAt = Number(alert.resolvedAt) || 0;
-      if (durableResolvedAt && (now - durableResolvedAt) < SYSTEM_INFO_RECOVERY_DAMPENER_MS) {
-        recentlyResolvedAlertKeys.set(key, durableResolvedAt);
-        return true;
-      }
-    }
-  } catch { /* alert sidecar remains best-effort for system info */ }
-  return false;
-}
-
-function emitSystemInfo(summary, full = '', alertType = null, opts = {}) {
+function emitSystemInfo(summary, full = '', alertType = null, dedupeKey = null) {
   const now = Date.now();
-  const eventDedupeKey = alertType ? normalizeOptionalText(opts.dedupeKey, 255) : null;
-  const dedupeKey = alertType ? (eventDedupeKey || alertType) : null;
+  const eventDedupeKey = alertType ? normalizeOptionalText(dedupeKey, 255) : null;
   const event = {
     id: `sys_${now}_${Math.random().toString(36).slice(2, 8)}`,
     ts: now,
@@ -1729,49 +1519,9 @@ function emitSystemInfo(summary, full = '', alertType = null, opts = {}) {
     type: 'inform',
   };
 
-  let suppressSystemInfo = Boolean(opts.suppressSystemInfo);
-
-  // Hook A: alert ingestion
-  if (alertType) {
-    const recoveryTarget = ALERT_RECOVERY_MAP[alertType];
-    if (!recoveryTarget && dedupeKey && wasRecentlyResolvedAlertKey(dedupeKey, now)) {
-      suppressSystemInfo = true;
-    }
-    if (recoveryTarget) {
-      // Recovery event — auto-resolve matching alerts
-      try {
-        if (opts.sourceAgent) {
-          const resolved = alertStore.autoResolve(`${recoveryTarget}:${opts.sourceAgent}`);
-          if (resolved?.dedupeKey) recordRecentlyResolvedAlertKey(resolved.dedupeKey, now);
-        } else {
-          const resolved = alertStore.autoResolveByPrefix(recoveryTarget);
-          if (Array.isArray(resolved)) {
-            for (const alert of resolved) recordRecentlyResolvedAlertKey(alert?.dedupeKey, now);
-          }
-        }
-      } catch { /* alert sidecar remains best-effort for system info */ }
-    } else if (!opts.skipAlertIngest) {
-      // Non-recovery event — ingest as alert
-      try {
-        alertStore.ingest({
-          alertType,
-          dedupeKey,
-          severity: ALERT_SEVERITY_MAP[alertType] || 'info',
-          source: opts.source || 'backend',
-          sourceAgent: opts.sourceAgent || null,
-          summary,
-          detail: full || null,
-          ...buildAlertActionFields(alertType, { ...opts, dedupeKey }),
-        });
-      } catch { /* ingest validation failure — non-fatal */ }
-    }
-  }
-
-  if (!suppressSystemInfo) {
-    ensureInfoGroup();
-    appendSystemInfoLog(event);
-    broadcastSSE('system_info', event);
-  }
+  ensureInfoGroup();
+  appendSystemInfoLog(event);
+  broadcastSSE('system_info', event);
 
   return event;
 }
@@ -1806,38 +1556,6 @@ const notificationRouter = new NotificationRouter({
         if (p.recovered) recovered.push(p.agentName);
         else blocked.push(p);
       }
-      // Per-agent alert ingestion (spec §11.4)
-      const recentlyRecoveredBlockedKeys = new Set();
-      for (const p of blocked) {
-        const perAgentDedupeKey = `agent_blocked:${p.agentName}`;
-        if (wasRecentlyResolvedAlertKey(perAgentDedupeKey)) {
-          recentlyRecoveredBlockedKeys.add(perAgentDedupeKey);
-        }
-        try {
-          alertStore.ingest({
-            alertType: 'agent_blocked',
-            dedupeKey: perAgentDedupeKey,
-            severity: 'warning',
-            source: 'backend',
-            sourceAgent: p.agentName,
-            summary: `Agent '${p.agentName}' blocked (${p.tier === BLOCK_TIER_TRANSIENT ? 'transient' : (p.tier === BLOCK_TIER_SOFT ? 'soft' : 'hard')})`,
-            detail: p.full || null,
-            owner: 'agent-runtime',
-            runbook: 'docs/runbooks/agent-blocked.md',
-            impact: 'the agent may be unable to process pending human or operator messages until the blocked state clears',
-            recoveryCondition: 'agent_recovered for this agent auto-resolves this alert',
-            correlation: {
-              dedupeKey: perAgentDedupeKey,
-              agent: p.agentName,
-              tier: p.tier === BLOCK_TIER_TRANSIENT ? 'transient' : (p.tier === BLOCK_TIER_SOFT ? 'soft' : 'hard'),
-            },
-          });
-        } catch { /* non-fatal */ }
-      }
-      for (const agentName of recovered) {
-        const resolved = alertStore.autoResolve(`agent_blocked:${agentName}`);
-        if (resolved?.dedupeKey) recordRecentlyResolvedAlertKey(resolved.dedupeKey);
-      }
       const parts = [];
       const fullParts = [];
       if (blocked.length) {
@@ -1855,10 +1573,7 @@ const notificationRouter = new NotificationRouter({
         summary: `Agent state summary: ${parts.join('; ')}`,
         full: fullParts.join('\n---\n'),
         alertType: singleRecovered ? 'agent_recovered' : 'agent_blocked',
-        agentName: singleBlocked?.agentName || singleRecovered || null,
         dedupeKey: singleBlocked ? `agent_blocked:${singleBlocked.agentName}` : null,
-        alertStoreManaged: true,
-        suppressSystemInfo: singleBlocked ? recentlyRecoveredBlockedKeys.has(`agent_blocked:${singleBlocked.agentName}`) : false,
       };
     },
     sinks: ['log'],
@@ -1868,28 +1583,9 @@ const notificationRouter = new NotificationRouter({
     dedupeKeyFn: (p) => `${p.agentName}:${p.marker}:${p.mode}`,
     sinks: ['sse'],
   },
-  agent_offline: {
-    cooldownMs: UNEXPECTED_OFFLINE_ALERT_THROTTLE_MS,
-    dedupeKeyFn: (p) => `${p.agentName}:${p.reason || 'unknown'}`,
-    sinks: ['log'],
-  },
-  resource_alert: {
-    cooldownMs: AGENT_SCOPE_ALERT_COOLDOWN_MS,
-    dedupeKeyFn: (p) => p.agentName,
-    sinks: ['log'],
-  },
 }, {
   log: (_family, payload) => {
-    if (!payload.summary) return;
-    const opts = {};
-    if (payload.agentName) {
-      opts.sourceAgent = payload.agentName;
-      opts.dedupeKey = `${_family}:${payload.agentName}:${payload.reason || ''}`.replace(/:$/, '');
-    }
-    if (payload.dedupeKey) opts.dedupeKey = payload.dedupeKey;
-    if (payload.alertStoreManaged) opts.skipAlertIngest = true;
-    if (payload.suppressSystemInfo) opts.suppressSystemInfo = true;
-    emitSystemInfo(payload.summary, payload.full || '', payload.alertType || _family, opts);
+    emitSystemInfo(payload.summary, payload.full, payload.alertType, payload.dedupeKey);
   },
   sse: (_family, payload) => {
     if (payload.sseEvent) broadcastSSE(payload.sseEvent, payload.sseData || payload);
@@ -2248,10 +1944,8 @@ function cleanupDeletedAgentRuntimeState(name) {
   if (machine) { machine.destroy(); agentMachines.delete(name); }
   invalidatePendingHumanTargets(name);
   localActivityState.delete(name);
-  localTmuxMissingState.delete(name);
   localCompactState.delete(name);
   localRuntimeSignalDigest.delete(name);
-  scopePressureState.delete(name);
   notificationRouter.clearAgent(name);
 
   const agentDataDir = agentDataPath(name);
@@ -2547,7 +2241,6 @@ function ensureAgentRuntimeRecord(name) {
       lastBlockedTail: '',
       lastBlockedCommand: '',
       lastBlockedServer: null,
-      rules: {},
     };
   }
   return agentRuntime[agentName];
@@ -2851,37 +2544,6 @@ function resolveLocalActivityCaptureSelection(agentNames = [], budget = 0) {
   return { selected: new Set(selected), ordered, currentCursor: normalizedCursor, nextCursor };
 }
 
-function isHumanMessageToAgent(msg, agentName) {
-  if (!msg || msg.type !== 'human') return false;
-  if (msg.to === agentName) return true;
-  if (msg.group && Array.isArray(msg.mentions) && msg.mentions.includes(agentName)) return true;
-  return false;
-}
-
-function didAgentAcknowledgeActionablePush(agentName, runtime, actionablePushAt, latestActionableMsg) {
-  if (!runtime || (Number(runtime.lastAgentOutboundAt) || 0) < actionablePushAt) return false;
-  if (!latestActionableMsg) return true;
-
-  const sourceId = typeof latestActionableMsg.id === 'string' ? latestActionableMsg.id : null;
-  const sourceFrom = typeof latestActionableMsg.from === 'string' ? latestActionableMsg.from : null;
-  const sourceGroup = typeof latestActionableMsg.group === 'string' ? latestActionableMsg.group : null;
-
-  let scanned = 0;
-  const maxScan = 400;
-  for (let i = messages.length - 1; i >= 0 && scanned < maxScan; i--) {
-    const msg = messages[i];
-    if (!msg || msg.from !== agentName) continue;
-    scanned++;
-
-    const ts = Number(msg.ts) || 0;
-    if (ts < actionablePushAt) break;
-    if (sourceId && msg.reply_to === sourceId) return true;
-    if (sourceGroup && msg.group === sourceGroup) return true;
-    if (!sourceGroup && sourceFrom && msg.to === sourceFrom) return true;
-  }
-  return false;
-}
-
 function getAgentInboxGateBlock(agentName) {
   const runtime = ensureAgentRuntimeRecord(agentName);
   if (!runtime) return null;
@@ -3046,9 +2708,9 @@ function applyRuntimeObservation(agentName, payload = {}) {
       'State: tmux session present but mcp-server.js process not detected.',
       'Offline reason set to: mcp-missing:auto',
     ].join('\n');
-    emitSystemInfo(`Agent '${agentName}' missing MCP process`, full, 'mcp_missing', { sourceAgent: agentName, dedupeKey: `mcp_missing:${agentName}` });
+    emitSystemInfo(`Agent '${agentName}' missing MCP process`, full, 'mcp_missing', `mcp_missing:${agentName}`);
   } else if (mcpRecovered) {
-    emitSystemInfo(`Agent '${agentName}' MCP process recovered`, `Agent '${agentName}' now has mcp-server.js running inside tmux.`, 'mcp_recovered', { sourceAgent: agentName });
+    emitSystemInfo(`Agent '${agentName}' MCP process recovered`, `Agent '${agentName}' now has mcp-server.js running inside tmux.`, 'mcp_recovered');
   }
 
   return {
@@ -3143,114 +2805,6 @@ function dispatchBlockedNotifications(transition) {
   return runtime;
 }
 
-function setAgentRuleState(agentName, code, active, buildDetail) {
-  const runtime = ensureAgentRuntimeRecord(agentName);
-  if (!runtime) return;
-  if (!runtime.rules || typeof runtime.rules !== 'object') runtime.rules = {};
-  const now = Date.now();
-  const prev = runtime.rules[code] || { active: false, changedAt: 0, firedAt: 0 };
-  if (prev.active === active) return;
-
-  runtime.rules[code] = {
-    active,
-    changedAt: now,
-    firedAt: active ? now : prev.firedAt || 0,
-  };
-  runtime.updatedAt = now;
-  saveAgentRuntime();
-
-  if (active) {
-    const detail = typeof buildDetail === 'function' ? buildDetail() : '';
-    emitSystemInfo(
-      `Agent '${agentName}' rule alert: ${code}`,
-      detail || `Rule ${code} triggered for agent '${agentName}'.`,
-      'agent_rule',
-      { sourceAgent: agentName, dedupeKey: `agent_rule:${agentName}:${code}` }
-    );
-  } else {
-    alertStore.autoResolve(`agent_rule:${agentName}:${code}`);
-  }
-}
-
-function sweepAgentRules() {
-  const now = Date.now();
-  for (const [agentName, agent] of Object.entries(agents)) {
-    if (!isAgentRecord(agent)) continue;
-    const state = getAgentDeliveryState(agentName);
-    const runtime = ensureAgentRuntimeRecord(agentName);
-    if (!runtime) continue;
-
-    if (!state.online || runtime.blocked === true) {
-      setAgentRuleState(agentName, 'no_inbox_check_after_push', false);
-      setAgentRuleState(agentName, 'inbox_checked_no_reply', false);
-      continue;
-    }
-
-    const unread = getUnreadInboxMessages(agentName).unread;
-    const unreadHuman = unread.filter(m => m.type === 'human');
-    const unreadActionable = unread.filter(m => m.type === 'human' || m.type === 'request');
-    const actionablePushAt = Number(runtime.lastActionablePushAt) || 0;
-    const latestActionableUnread = unreadActionable[unreadActionable.length - 1] || null;
-    const activeKnown = runtime.activeNow === true || runtime.activeNow === false;
-    const activeNow = runtime.activeNow === true;
-    const idleDurationSec = Math.max(0, Number(runtime.idleDurationSec) || 0);
-    const idleGateReady = activeKnown && !activeNow && idleDurationSec >= 1;
-    const outboundAcked = didAgentAcknowledgeActionablePush(
-      agentName,
-      runtime,
-      actionablePushAt,
-      latestActionableUnread
-    );
-    const needsInboxCheck = actionablePushAt > 0
-      && runtime.lastInboxCheckAt < actionablePushAt
-      && !outboundAcked
-      && idleGateReady
-      && (now - actionablePushAt) >= RULE_PUSH_ACK_TIMEOUT_MS;
-    setAgentRuleState(agentName, 'no_inbox_check_after_push', needsInboxCheck, () => {
-      return [
-        `Agent: ${agentName}`,
-        `lastPushNotifyAt: ${runtime.lastPushNotifyAt ? new Date(runtime.lastPushNotifyAt).toISOString() : 'n/a'}`,
-        `lastPushQueuedAt: ${runtime.lastPushQueuedAt ? new Date(runtime.lastPushQueuedAt).toISOString() : 'n/a'}`,
-        `lastPushDeliveredAt: ${runtime.lastPushDeliveredAt ? new Date(runtime.lastPushDeliveredAt).toISOString() : 'n/a'}`,
-        `lastActionablePushAt: ${actionablePushAt ? new Date(actionablePushAt).toISOString() : 'n/a'}`,
-        `lastPushKind: ${runtime.lastPushKind || 'unknown'}`,
-        `lastPushNeedsInboxCheck: ${runtime.lastPushNeedsInboxCheck === true ? 'yes' : 'no'}`,
-        `lastPushDeliveryDelayMs: ${Number(runtime.lastPushDeliveryDelayMs) || 0}`,
-        `lastInboxCheckAt: ${runtime.lastInboxCheckAt ? new Date(runtime.lastInboxCheckAt).toISOString() : 'n/a'}`,
-        `lastAgentOutboundAt: ${runtime.lastAgentOutboundAt ? new Date(runtime.lastAgentOutboundAt).toISOString() : 'n/a'}`,
-        `activeNow: ${activeKnown ? (activeNow ? 'yes' : 'no') : 'unknown'}`,
-        `idleDurationSec: ${idleDurationSec}`,
-        `idleGateReady: ${idleGateReady ? 'yes' : 'no'} (requires activeNow=no and idleDurationSec>=1)`,
-        `idleThresholdMs: ${IDLE_THRESHOLD_MS}`,
-        `outboundAcked: ${outboundAcked ? 'yes' : 'no'}`,
-        `latestActionableUnreadId: ${latestActionableUnread?.id || 'n/a'}`,
-        `timeoutMs: ${RULE_PUSH_ACK_TIMEOUT_MS}`,
-      ].join('\n');
-    });
-
-    const checkedButNoReply = actionablePushAt > 0
-      && runtime.lastInboxCheckAt >= actionablePushAt
-      && runtime.lastAgentOutboundAt < runtime.lastInboxCheckAt
-      && unreadHuman.filter(m => (Number(m.ts) || 0) <= runtime.lastInboxCheckAt).length > 0
-      && (now - runtime.lastInboxCheckAt) >= RULE_REPLY_TIMEOUT_MS;
-    setAgentRuleState(agentName, 'inbox_checked_no_reply', checkedButNoReply, () => {
-      const unreadHumanBeforeCheck = unreadHuman.filter(m => (Number(m.ts) || 0) <= runtime.lastInboxCheckAt);
-      const unreadHumanAfterCheck = unreadHuman.filter(m => (Number(m.ts) || 0) > runtime.lastInboxCheckAt);
-      const humans = [...new Set(unreadHuman.map(m => m.from).filter(Boolean))];
-      return [
-        `Agent: ${agentName}`,
-        `lastInboxCheckAt: ${new Date(runtime.lastInboxCheckAt).toISOString()}`,
-        `lastAgentOutboundAt: ${runtime.lastAgentOutboundAt ? new Date(runtime.lastAgentOutboundAt).toISOString() : 'n/a'}`,
-        `unreadHuman: ${unreadHuman.length}`,
-        `unreadHumanBeforeCheck: ${unreadHumanBeforeCheck.length}`,
-        `unreadHumanAfterCheck: ${unreadHumanAfterCheck.length}`,
-        `senders: ${humans.join(', ') || 'none'}`,
-        `timeoutMs: ${RULE_REPLY_TIMEOUT_MS}`,
-      ].join('\n');
-    });
-  }
-}
-
 function ensureServerRecord(serverId) {
   if (!serverId) return null;
   if (!servers[serverId] || typeof servers[serverId] !== 'object') {
@@ -3322,90 +2876,6 @@ function isServerInMaintenance(serverId, serverRecord = null) {
   const server = (serverRecord && typeof serverRecord === 'object') ? serverRecord : servers[id];
   if (server && typeof server.maintenance === 'boolean') return server.maintenance === true;
   return SERVER_MAINTENANCE_IDS.has(id);
-}
-
-function collectServerAffectedAgents(serverId, serverRecord = null) {
-  const affected = new Set();
-  if (serverRecord && Array.isArray(serverRecord.agents)) {
-    for (const name of serverRecord.agents) {
-      if (typeof name === 'string' && name.trim()) affected.add(name.trim());
-    }
-  }
-  for (const agent of Object.values(agents)) {
-    if (!isAgentRecord(agent)) continue;
-    if (normalizeServer(agent.server) !== serverId) continue;
-    if (agent.online === true && agent.manualDown !== true) affected.add(agent.name);
-  }
-  return [...affected].sort((a, b) => a.localeCompare(b));
-}
-
-function buildServerOfflineAlertDetail(serverId, reason, serverRecord = null, affectedAgents = []) {
-  const now = Date.now();
-  const heartbeatAt = Number(serverRecord?.heartbeatAt) || 0;
-  const lastSeen = Number(serverRecord?.lastSeen) || 0;
-  const heartbeatAgeMs = heartbeatAt > 0 ? Math.max(0, now - heartbeatAt) : null;
-  return [
-    `Server: ${serverId}`,
-    `Reason: ${reason || 'server-offline'}`,
-    `Last heartbeat: ${heartbeatAt ? new Date(heartbeatAt).toISOString() : 'unknown'}`,
-    `Last seen: ${lastSeen ? new Date(lastSeen).toISOString() : 'unknown'}`,
-    heartbeatAgeMs !== null ? `Heartbeat age ms: ${heartbeatAgeMs}` : null,
-    `Affected agents: ${affectedAgents.length ? affectedAgents.join(', ') : 'none'}`,
-    'Impact: remote agents on this server are marked offline and direct push delivery is unavailable until the relay recovers.',
-    'Runbook: verify the remote host, relay service, network path, and deployed version; restart the relay or put the server into maintenance if the outage is expected.',
-    'Recovery condition: the next accepted heartbeat from this server auto-resolves this alert.',
-  ].filter(Boolean).join('\n');
-}
-
-function emitServerOfflineAlert(serverId, reason, serverRecord = null, affectedAgents = null) {
-  const normalizedServerId = normalizeServer(serverId);
-  if (!normalizedServerId) return null;
-  if (isLocalAgentServer(normalizedServerId, LOCAL_SERVER_ID)) return null;
-  if (isServerInMaintenance(normalizedServerId, serverRecord)) return null;
-  const affected = Array.isArray(affectedAgents)
-    ? [...new Set(affectedAgents.filter((name) => typeof name === 'string' && name.trim()).map((name) => name.trim()))].sort((a, b) => a.localeCompare(b))
-    : collectServerAffectedAgents(normalizedServerId, serverRecord);
-  try {
-    const result = alertStore.ingest({
-      alertType: 'server_offline',
-      dedupeKey: `server_offline:${normalizedServerId}`,
-      severity: 'critical',
-      source: 'backend',
-      sourceAgent: normalizedServerId,
-      summary: `Remote server '${normalizedServerId}' is offline`,
-      detail: buildServerOfflineAlertDetail(normalizedServerId, reason, serverRecord, affected),
-      owner: 'remote-runtime',
-      runbook: 'docs/runbooks/remote-server-offline.md',
-      impact: 'remote agents on this server are marked offline and direct push delivery is unavailable until the relay recovers',
-      recoveryCondition: 'the next accepted heartbeat from this server auto-resolves this alert',
-      correlation: {
-        dedupeKey: `server_offline:${normalizedServerId}`,
-        serverId: normalizedServerId,
-        reason: reason || 'server-offline',
-        affectedAgents: affected,
-      },
-      tags: [
-        'server-outage',
-        `server:${normalizedServerId}`,
-        ...affected.slice(0, 18).map((name) => `agent:${name}`),
-      ],
-    });
-    return result.alert;
-  } catch (error) {
-    console.warn(`[server-alert] failed to ingest server_offline:${normalizedServerId}: ${error?.message || error}`);
-    return null;
-  }
-}
-
-function resolveServerOfflineAlert(serverId) {
-  const normalizedServerId = normalizeServer(serverId);
-  if (!normalizedServerId) return null;
-  try {
-    return alertStore.autoResolve(`server_offline:${normalizedServerId}`);
-  } catch (error) {
-    console.warn(`[server-alert] failed to resolve server_offline:${normalizedServerId}: ${error?.message || error}`);
-    return null;
-  }
 }
 
 function markAgentsOfflineForServer(serverId, reason, clearTmux = false) {
@@ -3523,9 +2993,7 @@ function refreshServerLiveness() {
     const heartbeatAt = Number(server.heartbeatAt) || 0;
     const isOnline = heartbeatAt > 0 && (now - heartbeatAt) <= HEARTBEAT_TTL_MS;
     if (server.online !== isOnline) {
-      let affectedAgents = [];
       if (!isOnline) {
-        affectedAgents = collectServerAffectedAgents(serverId, server);
         if (clearServerLiveState(server, now)) serversChanged = true;
       } else {
         server.online = true;
@@ -3536,7 +3004,6 @@ function refreshServerLiveness() {
         if (markAgentsOfflineForServer(serverId, `server-offline:${serverId}`, true)) {
           agentsChanged = true;
         }
-        emitServerOfflineAlert(serverId, 'heartbeat-expired', server, affectedAgents);
       }
     }
   }
@@ -3744,10 +3211,6 @@ function refreshHostTransportLiveness(now = Date.now()) {
       runtime.updatedAt = now;
       runtimeChanged = true;
     }
-    maybeEmitUnexpectedOfflineAlert(agent.name, 'host-missing:auto', {
-      server: normalizeServer(agent.server) || 'local',
-      detail: `app-server host heartbeat older than ${HOST_HEARTBEAT_TTL_MS}ms`,
-    });
   }
   return { agentsChanged, runtimeChanged };
 }
@@ -3792,7 +3255,6 @@ async function sweepLocalActivityDurations() {
   for (const row of localRows) {
     const { agent, runtime, manualDown, tmuxTarget } = row;
     if (!tmuxTarget) {
-      localTmuxMissingState.delete(agent.name);
       localActivityState.delete(agent.name);
       localCompactState.delete(agent.name);
       applyLocalRuntimeSignals(agent.name, {
@@ -3843,22 +3305,11 @@ async function sweepLocalActivityDurations() {
         runtime.updatedAt = Date.now();
         runtimeChanged = true;
       }
-      let missing = localTmuxMissingState.get(agent.name);
-      if (!missing) {
-        missing = { since: nowMs, alerted: false };
-        localTmuxMissingState.set(agent.name, missing);
-      }
-      const missingForMs = Math.max(0, nowMs - (Number(missing.since) || nowMs));
-      const wasOnline = agent.online === true;
-      const prevLastSeenMs = Number(agent.lastSeen) || 0;
-      const seenAgeMs = prevLastSeenMs > 0 ? Math.max(0, nowMs - prevLastSeenMs) : 0;
-      const recentEnough = prevLastSeenMs <= 0 || seenAgeMs <= AGENT_TMUX_MISSING_ALERT_MAX_AGE_MS;
-      const wasManualDown = manualDown;
       let transitioned = false;
       // online driven by machine via syncAgentMachine below
       const prevOnline = agent.online;
       if (agent.tmux !== null) { agent.tmux = null; agentsChanged = true; transitioned = true; }
-      if (!wasManualDown && agent.offlineReason !== 'tmux-missing:auto') {
+      if (!manualDown && agent.offlineReason !== 'tmux-missing:auto') {
         agent.offlineReason = 'tmux-missing:auto';
         agentsChanged = true;
         transitioned = true;
@@ -3867,17 +3318,6 @@ async function sweepLocalActivityDurations() {
       if (agent.online !== prevOnline) { agentsChanged = true; transitioned = true; }
       if (transitioned) {
         agent.lastSeen = nowMs;
-      }
-      if (!wasManualDown
-        && wasOnline
-        && recentEnough
-        && !missing.alerted
-        && missingForMs >= AGENT_TMUX_MISSING_ALERT_GRACE_MS) {
-        missing.alerted = true;
-        localTmuxMissingState.set(agent.name, missing);
-        if (agent.offlineReason === 'tmux-missing:auto') {
-          maybeEmitUnexpectedOfflineAlert(agent.name, 'tmux-missing:auto', { server: 'local', detail: `tmux target ${tmuxTarget} not found` });
-        }
       }
       if (isEphemeralAuditAgentName(agent.name)) pruneCandidates.add(agent.name);
       autoClearPrevReason.delete(agent.name);
@@ -3889,7 +3329,6 @@ async function sweepLocalActivityDurations() {
         workspacePath,
         mcpPresent,
       });
-      localTmuxMissingState.delete(agent.name);
       if (syncLocalAgentOnlineState(agent, runtime, tmuxTarget, manualDown)) {
         agentsChanged = true;
       }
@@ -3903,7 +3342,6 @@ async function sweepLocalActivityDurations() {
         workspacePath,
         mcpPresent,
       });
-      localTmuxMissingState.delete(agent.name);
       if (syncLocalAgentOnlineState(agent, runtime, tmuxTarget, manualDown)) {
         agentsChanged = true;
       }
@@ -3938,7 +3376,6 @@ async function sweepLocalActivityDurations() {
       }
     }
 
-    localTmuxMissingState.delete(agent.name);
     const compactSignal = detectAgentCompactSignal('', paneCapture.text);
     if (compactSignal) {
       const marker = normalizeCompactMarker(compactSignal.marker);
@@ -4021,266 +3458,18 @@ async function sweepLocalActivityDurations() {
   }
 }
 
-async function readLocalSwapUsageSnapshot() {
-  try {
-    const raw = await readFileAsync('/proc/meminfo', 'utf-8');
-    const fields = {};
-    for (const line of raw.split('\n')) {
-      const m = line.match(/^([A-Za-z_]+):\s+(\d+)\s+kB$/);
-      if (!m) continue;
-      fields[m[1]] = Number.parseInt(m[2], 10);
-    }
-    const totalKb = Number(fields.SwapTotal) || 0;
-    const freeKb = Number(fields.SwapFree) || 0;
-    if (totalKb <= 0) return null;
-    const usedKb = Math.max(0, totalKb - freeKb);
-    const usagePct = (usedKb / totalKb) * 100;
-    return { totalKb, freeKb, usedKb, usagePct };
-  } catch {
-    return null;
-  }
-}
+function runLocalActivitySweep() {
+  if (localActivitySweepRunning) return;
 
-async function sweepLocalSwapPressure() {
-  const snap = await readLocalSwapUsageSnapshot();
-  if (!snap) return;
-
-  swapAlertState.lastPct = snap.usagePct;
-  const usagePctText = snap.usagePct.toFixed(1);
-  const usedGb = (snap.usedKb / (1024 * 1024)).toFixed(2);
-  const totalGb = (snap.totalKb / (1024 * 1024)).toFixed(2);
-
-  if (snap.usagePct >= SWAP_ALERT_THRESHOLD_PCT) {
-    if (!swapAlertState.active) {
-      swapAlertState.active = true;
-      swapAlertState.lastAlertAt = Date.now();
-      emitSystemInfo(
-        `OOM warning: swap usage ${usagePctText}% (>= ${SWAP_ALERT_THRESHOLD_PCT}%)`,
-        [
-          `Swap used: ${usedGb} GiB / ${totalGb} GiB (${usagePctText}%)`,
-          `Threshold: ${SWAP_ALERT_THRESHOLD_PCT}%`,
-          'System memory pressure is high. Please intervene manually to avoid OOM killing agents.',
-        ].join('\n'),
-        'swap_high',
-        {
-          dedupeKey: 'swap_high',
-          owner: 'host-runtime',
-          runbook: 'docs/runbooks/swap-high.md',
-          impact: 'high swap usage can stall or kill local agent processes',
-          recoveryCondition: `swap usage falls to or below ${SWAP_ALERT_CLEAR_PCT.toFixed(1)}% and swap_clear auto-resolves this alert`,
-          correlation: {
-            dedupeKey: 'swap_high',
-            host: 'local',
-            thresholdPct: SWAP_ALERT_THRESHOLD_PCT,
-            clearPct: SWAP_ALERT_CLEAR_PCT,
-          },
-        }
-      );
-    }
-    return;
-  }
-
-  if (swapAlertState.active && snap.usagePct <= SWAP_ALERT_CLEAR_PCT) {
-    swapAlertState.active = false;
-    emitSystemInfo(
-      `OOM warning cleared: swap usage back to ${usagePctText}%`,
-      [
-        `Swap used: ${usedGb} GiB / ${totalGb} GiB (${usagePctText}%)`,
-        `Clear threshold: ${SWAP_ALERT_CLEAR_PCT.toFixed(1)}%`,
-      ].join('\n'),
-      'swap_clear',
-      { dedupeKey: 'swap_clear' }
-    );
-  }
-}
-
-function scopeUnitForAgent(agentName) {
-  const base = String(agentName || '').trim().replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
-  if (!base) return null;
-  return `agent-${base}.scope`;
-}
-
-function scopeUnitFromCgroupPath(cgroupPath) {
-  const text = String(cgroupPath || '').trim();
-  if (!text) return null;
-  const leaf = text.split('/').filter(Boolean).pop() || '';
-  return leaf.endsWith('.scope') ? leaf : null;
-}
-
-async function scopeUnitForPid(pid) {
-  const n = Number.parseInt(pid, 10);
-  if (!Number.isFinite(n) || n <= 1) return null;
-  try {
-    const raw = await readFileAsync(`/proc/${n}/cgroup`, 'utf-8');
-    for (const line of String(raw || '').split('\n')) {
-      if (!line) continue;
-      const idx = line.indexOf(':');
-      const idx2 = idx >= 0 ? line.indexOf(':', idx + 1) : -1;
-      if (idx2 < 0) continue;
-      const pathPart = line.slice(idx2 + 1).trim();
-      const unit = scopeUnitFromCgroupPath(pathPart);
-      if (unit) return unit;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-async function buildLocalPanePidMapAsync() {
-  const out = new Map();
-  const snapshotMap = buildLocalPaneSnapshotMapFromMetadata(await buildLocalPaneMetadataSnapshotAsync());
-  for (const [session, snapshot] of snapshotMap.entries()) {
-    const panePid = Number(snapshot?.panePid || 0);
-    if (!session || !Number.isFinite(panePid) || panePid <= 1) continue;
-    if (!out.has(session)) out.set(session, panePid);
-  }
-  return out;
-}
-
-function parseSystemdMemoryValue(raw) {
-  const text = String(raw || '').trim().toLowerCase();
-  if (!text || text === 'infinity' || text === 'max') return 0;
-  const n = Number.parseInt(text, 10);
-  return Number.isFinite(n) && n > 0 ? n : 0;
-}
-
-async function readAgentScopeMemory(agentName, panePidMap = null) {
-  const agent = agents[agentName];
-  const tmuxTarget = (typeof agent?.tmux === 'string' && agent.tmux.trim())
-    ? agent.tmux.trim()
-    : `${agentName}:0.0`;
-  const sessionName = sessionKeyFromTmuxTarget(tmuxTarget) || agentName;
-  const panePid = (panePidMap instanceof Map) ? panePidMap.get(sessionName) : null;
-  const unit = (await scopeUnitForPid(panePid)) || scopeUnitForAgent(agentName);
-  if (!unit) return null;
-  try {
-    const env = USER_RUNTIME_DIR && USER_DBUS_SESSION_BUS
-      ? { ...process.env, XDG_RUNTIME_DIR: USER_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS: USER_DBUS_SESSION_BUS }
-      : process.env;
-    const { stdout: out } = await execFileAsyncImpl(
-      'systemctl',
-      ['--user', 'show', unit, '--property=ActiveState', '--property=MemoryCurrent', '--property=MemoryHigh', '--value', '--no-pager'],
-      { encoding: 'utf-8', timeout: 3000, env }
-    );
-    const [activeStateRaw, currentRaw, highRaw] = String(out || '').split('\n');
-    const activeState = String(activeStateRaw || '').trim().toLowerCase();
-    if (activeState !== 'active') return null;
-    const memoryCurrent = parseSystemdMemoryValue(currentRaw);
-    const memoryHigh = parseSystemdMemoryValue(highRaw);
-    if (memoryCurrent <= 0 || memoryHigh <= 0) return null;
-    return { unit, memoryCurrent, memoryHigh };
-  } catch {
-    return null;
-  }
-}
-
-function pushResourceAlertToAgent(agentName, summary) {
-  const agent = agents[agentName];
-  if (!isAgentRecord(agent) || !agent.tmux) return;
-  const state = getAgentDeliveryState(agentName);
-  if (!state.online) return;
-
-  const payload = `[RESOURCE ALERT] ${summary}\nPlease pause heavy tasks, checkpoint progress, and reduce memory usage immediately.`;
-  const queuePath = new URL(PUSH_QUEUE_URL).pathname;
-  fetchWebBridge(PUSH_QUEUE_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal: AbortSignal.timeout(WEB_BRIDGE_FETCH_TIMEOUT_MS),
-    body: JSON.stringify({
-      from: 'agent-chat-v2',
-      to: agent.tmux,
-      payload,
-      notifyMeta: {
-        kind: 'resource_alert',
-        requiresInboxCheck: false,
-        sourceMsgId: null,
-        unreadCount: 0,
-        hasHumanUnread: false,
-        hasRequestUnread: false,
-        needsReply: false,
-        hasMcp: false,
-      },
-    }),
-  }, `pushResourceAlertToAgent() POST ${queuePath} agent=${agentName}`).catch((e) => {
-    console.warn(`[scope-alert] queue push failed for ${agentName}: ${e.message}`);
-  });
-}
-
-function formatBytesGiB(bytes) {
-  return (bytes / (1024 ** 3)).toFixed(2);
-}
-
-async function sweepAgentScopePressure() {
-  if (!AGENT_SCOPE_MONITOR_ENABLED) return;
-  const now = Date.now();
-  const panePidMap = await buildLocalPanePidMapAsync();
-  const localAgentNames = Object.values(agents)
-    .filter(isAgentRecord)
-    .filter(agent => {
-      const serverId = normalizeServer(agent.server);
-      return isLocalAgentServer(serverId, LOCAL_SERVER_ID);
-    })
-    .map(agent => agent.name);
-
-  const activeSet = new Set(localAgentNames);
-  for (const key of [...scopePressureState.keys()]) {
-    if (!activeSet.has(key)) scopePressureState.delete(key);
-  }
-
-  for (const agentName of localAgentNames) {
-    const scope = await readAgentScopeMemory(agentName, panePidMap);
-    const prev = scopePressureState.get(agentName) || { high: false };
-    if (!scope) {
-      if (prev.high) scopePressureState.set(agentName, { high: false });
-      continue;
-    }
-
-    const ratio = scope.memoryCurrent / scope.memoryHigh;
-    const highNow = ratio >= 1;
-
-    if (highNow) {
-      if (!prev.high) scopePressureState.set(agentName, { high: true });
-      const summary = `agent=${agentName} unit=${scope.unit} memoryHigh exceeded (${formatBytesGiB(scope.memoryCurrent)}GiB / ${formatBytesGiB(scope.memoryHigh)}GiB, ${(ratio * 100).toFixed(1)}%)`;
-      const result = notificationRouter.emit('resource_alert', {
-        agentName,
-        summary: `Agent '${agentName}' memory high exceeded`,
-        full: summary,
-      });
-      if (result.accepted) pushResourceAlertToAgent(agentName, summary);
-      continue;
-    }
-
-    const clearNow = ratio <= AGENT_SCOPE_ALERT_CLEAR_RATIO;
-    if (prev.high && clearNow) {
-      scopePressureState.set(agentName, { high: false });
-      notificationRouter.emit('resource_alert', {
-        agentName,
-        summary: `Agent '${agentName}' memory pressure recovered`,
-        full: `agent=${agentName} unit=${scope.unit} current=${formatBytesGiB(scope.memoryCurrent)}GiB high=${formatBytesGiB(scope.memoryHigh)}GiB (${(ratio * 100).toFixed(1)}%)`,
-      }, { bypassCooldown: true });
-    }
-  }
-}
-
-function runAsyncSweep(label, fn, stateKey) {
-  if (stateKey === 'localActivity' && localActivitySweepRunning) return;
-  if (stateKey === 'localSwap' && localSwapSweepRunning) return;
-  if (stateKey === 'agentScope' && agentScopeSweepRunning) return;
-
-  if (stateKey === 'localActivity') localActivitySweepRunning = true;
-  if (stateKey === 'localSwap') localSwapSweepRunning = true;
-  if (stateKey === 'agentScope') agentScopeSweepRunning = true;
+  localActivitySweepRunning = true;
 
   Promise.resolve()
-    .then(fn)
+    .then(sweepLocalActivityDurations)
     .catch((error) => {
-      console.error(`[${label}] ${error?.message || error}`);
+      console.error(`[sweepLocalActivityDurations] ${error?.message || error}`);
     })
     .finally(() => {
-      if (stateKey === 'localActivity') localActivitySweepRunning = false;
-      if (stateKey === 'localSwap') localSwapSweepRunning = false;
-      if (stateKey === 'agentScope') agentScopeSweepRunning = false;
+      localActivitySweepRunning = false;
     });
 }
 
@@ -4303,14 +3492,14 @@ export function computeAdaptiveSweepIntervalMs(baseIntervalMs, agentCount = 0) {
   return Math.max(normalizedBase, normalizedAgentCount * AGENT_SWEEP_INTERVAL_PER_AGENT_MS);
 }
 
-function scheduleAdaptiveSweepLoop(label, fn, stateKey, baseIntervalMs) {
+function scheduleLocalActivitySweep() {
   const tick = () => {
     if (!backgroundLoopsStarted) return;
-    runAsyncSweep(label, fn, stateKey);
-    const nextDelay = computeAdaptiveSweepIntervalMs(baseIntervalMs, countLocalSweepAgents());
+    runLocalActivitySweep();
+    const nextDelay = computeAdaptiveSweepIntervalMs(LOCAL_ACTIVITY_SWEEP_INTERVAL_MS, countLocalSweepAgents());
     trackLifecycleTimeout(tick, nextDelay, { unref: true });
   };
-  const initialDelay = computeAdaptiveSweepIntervalMs(baseIntervalMs, countLocalSweepAgents());
+  const initialDelay = computeAdaptiveSweepIntervalMs(LOCAL_ACTIVITY_SWEEP_INTERVAL_MS, countLocalSweepAgents());
   trackLifecycleTimeout(tick, initialDelay, { unref: true });
 }
 
@@ -4411,7 +3600,6 @@ function applyServerHeartbeat(serverId, payload = {}, sourceIp = null) {
     if (agentsChanged) saveAgents();
     return { ok: true, leaseAccepted: true, leaseReason: 'maintenance', maintenance: true, ignored: true };
   }
-  const wasOnline = Boolean(server.online);
   const incomingInstanceId = normalizeRelayInstanceId(payload.instanceId);
   const incomingBootTs = normalizeRelayBootTs(payload.bootTs);
   const lease = evaluateHeartbeatLease(server, incomingInstanceId, incomingBootTs, now);
@@ -4447,15 +3635,12 @@ function applyServerHeartbeat(serverId, payload = {}, sourceIp = null) {
   server.agents = liveAgents;
   server.agentCount = liveAgents.length;
 
-  if (!wasOnline) {
-    resolveServerOfflineAlert(serverId);
-  }
   if (lease.takeover) {
     emitSystemInfo(
       `Remote server '${serverId}' heartbeat instance switched`,
       `Server '${serverId}' lease takeover: reason=${lease.reason}, instanceId=${incomingInstanceId || 'unknown'}, bootTs=${incomingBootTs || 0}.`,
       'server_takeover',
-      { dedupeKey: `server_takeover:${serverId}` }
+      `server_takeover:${serverId}`
     );
   }
 
@@ -4525,9 +3710,6 @@ function applyServerHeartbeat(serverId, payload = {}, sourceIp = null) {
     // online/manualDown driven by machine
     syncAgentMachine(agent.name, { heartbeatMissing: true });
     if (agent.online !== wasOnline || agent.manualDown !== wasManualDown) agentsChanged = true;
-    if (wasOnline && !wasManualDown) {
-      maybeEmitUnexpectedOfflineAlert(agent.name, reason, { server: serverId, detail: 'Missing in remote heartbeat snapshot' });
-    }
   }
 
   saveServers();
@@ -5077,7 +4259,6 @@ app.get('/health', (_req, res) => {
       getAgentDeliveryState,
       getAgentRuntime: (name) => agentRuntime[name],
       getAgentRuntimeRows: () => Object.values(agentRuntime).filter(row => row && typeof row === 'object'),
-      listAlerts: () => alertStore.dump(),
       readDeliveryEvents,
       messageCount: messages.length,
     }),
@@ -5146,10 +4327,6 @@ app.post('/api/servers/:id/offline', requireBearer, (req, res) => {
       requestInstanceId,
     });
   }
-  const wasOnline = Boolean(server.online);
-  const affectedAgents = collectServerAffectedAgents(serverId, server);
-  const previousHeartbeatAt = Number(server.heartbeatAt) || 0;
-  const previousLastSeen = Number(server.lastSeen) || 0;
   const now = Date.now();
   server.heartbeatAt = 0;
   clearServerLiveState(server, now);
@@ -5157,14 +4334,6 @@ app.post('/api/servers/:id/offline', requireBearer, (req, res) => {
   const reason = maintenance ? `server-maintenance:${serverId}` : `server-offline:${serverId}`;
   if (markAgentsOfflineForServer(serverId, reason, true)) saveAgents();
   saveServers();
-  if (wasOnline && !maintenance) {
-    emitServerOfflineAlert(
-      serverId,
-      'explicit-offline',
-      { ...server, heartbeatAt: previousHeartbeatAt, lastSeen: previousLastSeen },
-      affectedAgents
-    );
-  }
   res.json({
     ok: true,
     server: {
@@ -5532,8 +4701,6 @@ app.post('/api/agents/:name/offline', requireAgentToken(_tokenFromName), (req, r
   if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
   const agent = agents[agentName];
   if (!isAgentRecord(agent)) return res.status(404).json({ error: 'agent not found' });
-  const wasOnline = agent.online === true;
-  const wasManualDown = agent.manualDown === true;
   const reason = (typeof req.body?.reason === 'string' && req.body.reason.trim())
     ? req.body.reason.trim()
     : 'manual-offline';
@@ -5550,9 +4717,6 @@ app.post('/api/agents/:name/offline', requireAgentToken(_tokenFromName), (req, r
   else syncAgentMachine(agentName, { tmuxMissing: true });
   if (!saveAgentsOrRollback(agentName, persistenceSnapshot)) {
     return res.status(503).json({ error: 'agents persistence failed' });
-  }
-  if (wasOnline && !manualDown && !wasManualDown) {
-    maybeEmitUnexpectedOfflineAlert(agentName, reason, { server: normalizeServer(agent.server) || 'local', detail: 'Marked offline via API' });
   }
   res.json({ ok: true, agent: serializeAgent(agent) });
 });
@@ -5887,206 +5051,6 @@ app.post('/api/runtime/push-delivered', (req, res) => {
   res.json({ ok: true, agent: agentName });
 });
 
-// ── Framework Presets CRUD ─────────────────────────────────────────────
-app.get('/api/framework-presets', requireBearer, (_req, res) => {
-  return res.json(frameworkPresets.map(p => ({
-    ...p,
-    apiKey: p.apiKey ? true : null,
-  })));
-});
-
-app.post('/api/framework-presets', requireBearer, (req, res) => {
-  const b = req.body || {};
-  const name = normalizeOptionalText(b.name, 128);
-  if (!name) return res.status(400).json({ error: 'name is required' });
-  let id = 'preset_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
-  for (let i = 0; i < 10 && frameworkPresets.some(p => p.id === id); i++) {
-    id = 'preset_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
-  }
-  if (frameworkPresets.some(p => p.id === id)) return res.status(500).json({ error: 'failed to generate unique preset id' });
-  const extraArgs = normalizeOptionalText(b.extraArgs, 4000) || null;
-  if (extraArgs && SHELL_METACHAR_RE.test(extraArgs)) {
-    return res.status(400).json({ error: 'extraArgs contains disallowed shell characters' });
-  }
-  const apiBaseUrl = normalizeOptionalText(b.apiBaseUrl, 512) || null;
-  if (apiBaseUrl) {
-    try {
-      const parsed = new URL(apiBaseUrl);
-      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('not http(s)');
-      if (parsed.username || parsed.password) throw new Error('credentials in URL');
-    } catch {
-      return res.status(400).json({ error: 'apiBaseUrl must be a valid HTTP(S) URL without embedded credentials' });
-    }
-  }
-  const preset = {
-    id,
-    name,
-    framework: normalizeOptionalText(b.framework, 32) || null,
-    provider: normalizeOptionalText(b.provider, 64) || null,
-    model: normalizeOptionalText(b.model, 256) || null,
-    reasoning: normalizeOptionalText(b.reasoning, 64) || null,
-    extraArgs,
-    apiBaseUrl,
-    apiKey: normalizeOptionalText(b.apiKey, 256) || null,
-  };
-  frameworkPresets.push(preset);
-  if (!saveFrameworkPresets()) {
-    frameworkPresets.pop();
-    return res.status(503).json({ error: 'framework preset persistence failed' });
-  }
-  return res.json({ ok: true, preset: { ...preset, apiKey: preset.apiKey ? true : null } });
-});
-
-app.put('/api/framework-presets/:id', requireBearer, (req, res) => {
-  const idx = frameworkPresets.findIndex(p => p.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'preset not found' });
-  const b = req.body || {};
-  const name = normalizeOptionalText(b.name, 128);
-  if (!name) return res.status(400).json({ error: 'name is required' });
-  const extraArgs = normalizeOptionalText(b.extraArgs, 4000) || null;
-  if (extraArgs && SHELL_METACHAR_RE.test(extraArgs)) {
-    return res.status(400).json({ error: 'extraArgs contains disallowed shell characters' });
-  }
-  const apiBaseUrl = normalizeOptionalText(b.apiBaseUrl, 512) || null;
-  if (apiBaseUrl) {
-    try {
-      const parsed = new URL(apiBaseUrl);
-      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('not http(s)');
-      if (parsed.username || parsed.password) throw new Error('credentials in URL');
-    } catch {
-      return res.status(400).json({ error: 'apiBaseUrl must be a valid HTTP(S) URL without embedded credentials' });
-    }
-  }
-  const previousPreset = frameworkPresets[idx];
-  const nextPreset = {
-    ...previousPreset,
-    name,
-    framework: normalizeOptionalText(b.framework, 32) || null,
-    provider: normalizeOptionalText(b.provider, 64) || null,
-    model: normalizeOptionalText(b.model, 256) || null,
-    reasoning: normalizeOptionalText(b.reasoning, 64) || null,
-    extraArgs,
-    apiBaseUrl,
-    apiKey: normalizeOptionalText(b.apiKey, 256) || previousPreset.apiKey || null,
-  };
-  frameworkPresets[idx] = nextPreset;
-  if (!saveFrameworkPresets()) {
-    frameworkPresets[idx] = previousPreset;
-    return res.status(503).json({ error: 'framework preset persistence failed' });
-  }
-  return res.json({ ok: true, preset: { ...frameworkPresets[idx], apiKey: frameworkPresets[idx].apiKey ? true : null } });
-});
-
-app.delete('/api/framework-presets/:id', requireBearer, (req, res) => {
-  const idx = frameworkPresets.findIndex(p => p.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'preset not found' });
-  const removed = frameworkPresets.splice(idx, 1)[0];
-  if (!saveFrameworkPresets()) {
-    frameworkPresets.splice(idx, 0, removed);
-    return res.status(503).json({ error: 'framework preset persistence failed' });
-  }
-  return res.json({ ok: true, preset: { ...removed, apiKey: removed.apiKey ? true : null } });
-});
-
-// ── Alerts CRUD ───────────────────────────────────────────────────────
-function respondAlertStoreError(res, error, fallbackMessage) {
-  if (error.code === 'not_found') return res.status(404).json({ error: error.message });
-  if (error.code === 'persistence_failed') return res.status(503).json({ error: error.message });
-  if (error.code === 'bad_transition' || error.code === 'bad_request') {
-    return res.status(400).json({ error: error.message });
-  }
-  if (error.code) return res.status(400).json({ error: error.message });
-  return res.status(500).json({ error: fallbackMessage });
-}
-
-app.get('/api/alerts', requireBearer, (req, res) => {
-  const filters = {};
-  if (req.query.status) filters.status = req.query.status;
-  if (req.query.severity) filters.severity = req.query.severity;
-  if (req.query.sourceAgent) filters.sourceAgent = req.query.sourceAgent;
-  if (req.query.alertType) filters.alertType = req.query.alertType;
-  if (req.query.assignee) filters.assignee = req.query.assignee;
-  if (req.query.limit) filters.limit = req.query.limit;
-  if (req.query.offset) filters.offset = req.query.offset;
-  return res.json(alertStore.listAlerts(filters));
-});
-
-app.get('/api/alerts/stats', requireBearer, (_req, res) => {
-  return res.json(alertStore.getStats());
-});
-
-app.get('/api/alerts/:id', requireBearer, (req, res) => {
-  const alert = alertStore.getAlert(req.params.id);
-  if (!alert) return res.status(404).json({ error: 'alert not found' });
-  return res.json(alert);
-});
-
-// Accept Bearer OR agent-token (agent can only transition alerts assigned to them)
-const _alertTransitionAuth = (req, res, next) => {
-  const expectedBearer = normalizeOptionalText(process.env.API_TOKEN, 512);
-  // No API_TOKEN configured — pass through (matches requireBearer behavior)
-  if (!expectedBearer) return next();
-  // Bearer token matches — pass through
-  if (getBearerToken(req) === expectedBearer) return next();
-  // Fall back to agent-token auth: agent can transition their assigned alerts
-  const alert = alertStore.getAlert(req.params.id);
-  if (!alert) return res.status(404).json({ error: 'alert not found' });
-  const assignee = alert.assignee;
-  if (!assignee) return res.status(403).json({ error: 'alert has no assignee — bearer token required' });
-  const tokenResult = checkAgentToken(assignee, req);
-  if (!tokenResult.ok) {
-    if (AGENT_TOKEN_MODE === 'audit') { console.warn(`[auth] alert-transition agent-token ${tokenResult.reason}: agent=${assignee}`); return next(); }
-    return res.status(403).json({ error: `agent token ${tokenResult.reason}` });
-  }
-  next();
-};
-app.post('/api/alerts/:id/transition', _alertTransitionAuth, (req, res) => {
-  try {
-    const status = (typeof req.body?.status === 'string') ? req.body.status.trim() : '';
-    if (!status) return res.status(400).json({ error: 'status is required' });
-    const alert = alertStore.transition(req.params.id, status, {
-      actor: req.body.actor || 'operator',
-      assignee: req.body.assignee || null,
-      suppressUntil: req.body.suppressUntil ? Number(req.body.suppressUntil) : undefined,
-    });
-    return res.json({ ok: true, alert });
-  } catch (error) {
-    return respondAlertStoreError(res, error, 'failed to transition alert');
-  }
-});
-
-app.post('/api/alerts/:id/notes', requireBearer, (req, res) => {
-  try {
-    const alert = alertStore.addNote(req.params.id, {
-      author: req.body?.author || 'operator',
-      text: req.body?.text || '',
-    });
-    return res.json({ ok: true, alert });
-  } catch (error) {
-    return respondAlertStoreError(res, error, 'failed to add note');
-  }
-});
-
-app.patch('/api/alerts/:id', requireBearer, (req, res) => {
-  try {
-    const alert = alertStore.updateAlert(req.params.id, req.body || {});
-    return res.json({ ok: true, alert });
-  } catch (error) {
-    return respondAlertStoreError(res, error, 'failed to update alert');
-  }
-});
-
-app.delete('/api/alerts/:id', requireBearer, (req, res) => {
-  try {
-    const alert = alertStore.deleteAlert(req.params.id);
-    if (!alert) return res.status(404).json({ error: 'alert not found' });
-    broadcastSSE('alert_deleted', alert);
-    return res.json({ ok: true, alert });
-  } catch (error) {
-    return respondAlertStoreError(res, error, 'failed to delete alert');
-  }
-});
-
 // ── Groups CRUD ───────────────────────────────────────────────────────
 app.post('/api/groups', requireBridgeSecret, (req, res) => {
   const { name, members } = req.body;
@@ -6217,22 +5181,7 @@ app.post('/api/system/info', requireBridgeSecret, (req, res) => {
   if (!summary) return res.status(400).json({ error: 'summary required' });
   const alertType = (typeof req.body?.alertType === 'string') ? req.body.alertType.trim() : null;
   const dedupeKey = (typeof req.body?.dedupeKey === 'string') ? req.body.dedupeKey.trim() : undefined;
-  const sourceAgent = (typeof req.body?.sourceAgent === 'string') ? req.body.sourceAgent.trim() : undefined;
-  const opts = {};
-  if (dedupeKey) opts.dedupeKey = dedupeKey;
-  if (sourceAgent) opts.sourceAgent = sourceAgent;
-  for (const key of ALERT_ACTION_FIELD_KEYS) {
-    if (key === 'correlation') {
-      if (req.body?.correlation && typeof req.body.correlation === 'object' && !Array.isArray(req.body.correlation)) {
-        opts.correlation = req.body.correlation;
-      }
-      continue;
-    }
-    const value = normalizeOptionalText(req.body?.[key], key === 'runbook' ? 512 : 1024);
-    if (value) opts[key] = value;
-  }
-  opts.source = 'bridge';
-  const event = emitSystemInfo(summary, full, alertType || null, opts);
+  const event = emitSystemInfo(summary, full, alertType || null, dedupeKey);
   res.json({ ok: true, id: event.id });
 });
 
@@ -6994,12 +5943,7 @@ app.get('/api/agents/:name/groups', (req, res) => {
 function shutdown() {
   console.log('Shutting down, saving data...');
   refreshServerLiveness();
-  Promise.allSettled([
-    sweepLocalActivityDurations(),
-    sweepLocalSwapPressure(),
-    sweepAgentScopePressure(),
-  ]).finally(() => {
-    sweepAgentRules();
+  sweepLocalActivityDurations().catch(error => console.error('[shutdown] activity sweep failed:', error)).finally(() => {
     flushAllPendingJsonWrites();
     saveAgents(true);
     saveGroups();
@@ -7071,18 +6015,7 @@ function startBackgroundLoops() {
     refreshServerLiveness();
   }, SERVER_SWEEP_INTERVAL_MS);
 
-  scheduleAdaptiveSweepLoop('sweepLocalActivityDurations', sweepLocalActivityDurations, 'localActivity', LOCAL_ACTIVITY_SWEEP_INTERVAL_MS);
-
-  trackLifecycleInterval(() => {
-    sweepAgentRules();
-  }, RULE_SWEEP_INTERVAL_MS);
-
-  scheduleAdaptiveSweepLoop('sweepLocalSwapPressure', sweepLocalSwapPressure, 'localSwap', SWAP_SWEEP_INTERVAL_MS);
-
-  scheduleAdaptiveSweepLoop('sweepAgentScopePressure', sweepAgentScopePressure, 'agentScope', AGENT_SCOPE_SWEEP_INTERVAL_MS);
-
-  // Prune resolved alerts every hour
-  trackLifecycleInterval(() => { alertStore.pruneResolved(); }, 3600_000);
+  scheduleLocalActivitySweep();
 }
 
 function stopBackgroundLoops() {
@@ -7103,9 +6036,7 @@ export function startServer({ port = PORT, host = '127.0.0.1' } = {}) {
     const server = app.listen(port, host);
     server.on('listening', () => {
       serverInstance = server;
-      runAsyncSweep('sweepLocalActivityDurations', sweepLocalActivityDurations, 'localActivity');
-      runAsyncSweep('sweepLocalSwapPressure', sweepLocalSwapPressure, 'localSwap');
-      runAsyncSweep('sweepAgentScopePressure', sweepAgentScopePressure, 'agentScope');
+      runLocalActivitySweep();
       console.log(`Agent Chat v2 backend listening on http://${host}:${port}`);
       const agentCount = Object.values(agents).filter(isAgentRecord).length;
       console.log(`  Agents: ${agentCount}, Messages: ${messages.length}, Groups: ${Object.keys(groups).length}`);

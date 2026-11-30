@@ -1,10 +1,6 @@
 # Agent Chat Operations Runbook
 
-This runbook replaces `agent-doctor` style tooling.  
-Use these commands directly during incident response.
-
-Primary CLI is now `agentchat`.  
-Legacy commands (`agent-update`, `agent-audit`, `agent-up`, etc.) are deprecated wrappers and still work for compatibility.
+Use `agentchat` on the host that owns the agent or relay.
 
 ## 1) Remote Service Lifecycle
 
@@ -128,8 +124,8 @@ pgrep -af "push-relay\\.js|agent-chat-push-relay|com\\.agentchat\\.push-relay"
 ## 4) Offline Delivery Semantics
 
 When a target agent is offline:
-- send returns `target_offline`
-- message is archived/queued (not real-time delivered)
+- The backend stores the direct message and returns a `target_offline` warning with `queued: true`.
+- The recipient can read it from the inbox after reconnecting.
 
 You can still issue commands, but do not expect immediate reply until relay resumes.
 
@@ -157,12 +153,41 @@ If any of the three fails, treat relay shutdown as incomplete.
 
 ### Host-local agent shutdown
 
-`agentchat down <agent>` acts on the tmux session for that agent on the current runtime host. The backend is used for name resolution, active-work guard, and offline marking; it is not a global remote shutdown command.
+Run `agentchat down <agent>` on the agent's host. For tmux agents, check the session has closed and inspect the archived pane output or resume hint. For Codex app-server agents, the command checks the control socket, refuses a busy turn and prints the saved thread ID on shutdown. Use `agentchat ls` and the backend agent detail to verify the resulting offline state.
 
-After downing a host-local agent, verify:
-1. no tmux session for the agent (`tmux has-session -t <agent>` fails)
-2. backend agent detail shows the expected offline/manual-down state
-3. archived pane output and resume hint were captured when the agent type requires it
+### Codex host recovery and per-agent environment
+
+On Linux, `agentchat up` enables and starts one systemd user service per app-server host.
+With linger enabled, the user manager starts it at boot and restarts failed hosts after 5 seconds,
+up to six starts per two minutes. The host resumes its saved thread. Backend restarts leave
+ongoing turns in the host's own cgroup. Use `agentchat ls` to see the unit name and state.
+An accepted `agentchat down` disables the unit and stops its cgroup, including during a restart.
+
+Check linger with `loginctl show-user "$(id -un)" -p Linger`. Without linger or a reachable user
+bus, a new Linux host starts detached with a warning. To enable boot recovery, run
+`loginctl enable-linger "$(id -un)"`, verify `systemctl --user show` succeeds, then stop and
+start the agent. Use the same down/up sequence to migrate an existing detached host after its
+current turn finishes. macOS runs hosts detached. The unit reads the agent's launch environment from
+`host.env` in its private state directory (mode 0600).
+
+For an agent with a separate login and a local HTTP/SOCKS proxy, stop the agent, then run
+the following in Bash. Supply its existing working directory and resume ID as usual.
+
+```bash
+proxy_args=()
+for key in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+  proxy_args+=(--env "$key=http://127.0.0.1:7890")
+done
+for key in ALL_PROXY all_proxy; do
+  proxy_args+=(--env "$key=socks5://127.0.0.1:7890")
+done
+agentchat up budget --transport app-server --env CODEX_HOME="$HOME/.codex-budget" "${proxy_args[@]}"
+agentchat ls --all
+```
+
+The launch environment is saved in the agent's private `meta.json`. Repeating a key replaces its
+value. Rollout lookup and project trust use that agent's `CODEX_HOME`. Set the same `CODEX_HOME`
+in your terminal before using a printed `codex resume` command.
 
 ## 7) Debt Hygiene Commands
 

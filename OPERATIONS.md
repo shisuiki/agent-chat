@@ -1,10 +1,6 @@
 # Agent Chat Operations Runbook
 
-This runbook replaces `agent-doctor` style tooling.  
-Use these commands directly during incident response.
-
-Primary CLI is now `agentchat`.  
-Legacy commands (`agent-update`, `agent-audit`, `agent-up`, etc.) are deprecated wrappers and still work for compatibility.
+Use `agentchat` on the host that owns the agent or relay.
 
 ## 1) Remote Service Lifecycle
 
@@ -128,8 +124,8 @@ pgrep -af "push-relay\\.js|agent-chat-push-relay|com\\.agentchat\\.push-relay"
 ## 4) Offline Delivery Semantics
 
 When a target agent is offline:
-- send returns `target_offline`
-- message is archived/queued (not real-time delivered)
+- The backend stores the direct message and returns a `target_offline` warning with `queued: true`.
+- The recipient can read it from the inbox after reconnecting.
 
 You can still issue commands, but do not expect immediate reply until relay resumes.
 
@@ -157,12 +153,7 @@ If any of the three fails, treat relay shutdown as incomplete.
 
 ### Host-local agent shutdown
 
-`agentchat down <agent>` acts on the tmux session for that agent on the current runtime host. The backend is used for name resolution, active-work guard, and offline marking; it is not a global remote shutdown command.
-
-After downing a host-local agent, verify:
-1. no tmux session for the agent (`tmux has-session -t <agent>` fails)
-2. backend agent detail shows the expected offline/manual-down state
-3. archived pane output and resume hint were captured when the agent type requires it
+Run `agentchat down <agent>` on the agent's host. For tmux agents, check the session has closed and inspect the archived pane output or resume hint. For Codex app-server agents, the command checks the control socket, refuses a busy turn and prints the saved thread ID on shutdown. Use `agentchat ls` and the backend agent detail to verify the resulting offline state.
 
 ## 7) Debt Hygiene Commands
 

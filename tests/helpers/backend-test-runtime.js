@@ -29,7 +29,6 @@ export async function createBackendTestContext(prefix, seed = {}) {
   writeJson(path.join(dataDir, 'servers.json'), seed.servers || {});
   writeJson(path.join(dataDir, 'agent_runtime.json'), seed.agentRuntime || {});
   if (seed.legacyAlerts) writeJson(path.join(dataDir, 'alerts.json'), seed.legacyAlerts);
-  writeJson(path.join(dataDir, 'framework-presets.json'), seed.frameworkPresets || []);
   writeJson(path.join(dataDir, 'local_activity_sweep.json'), { selectionCursor: 0 });
   if (seed.deletedAgents) writeJson(path.join(dataDir, 'deleted_agents.json'), seed.deletedAgents);
   writeJson(path.join(dataDir, '.msg_counter'), seed.msgCounter || 0);

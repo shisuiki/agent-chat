@@ -281,7 +281,6 @@ describe('server dashboard mutation boundary', () => {
   test.each([
     ['/', ['<title>Agent Monitor</title>', 'AGENT MONITOR']],
     ['/agents/alpha', ['<title>Agent Detail · alpha</title>', 'Agent Detail', 'id="tab-settings"']],
-    ['/config', ['<title>Config</title>', '<h1>GLOBAL CONFIG</h1>']],
   ])('serves %s as non-cacheable html', async (route, markers) => {
     const mod = await setup();
 
@@ -452,35 +451,6 @@ describe('server dashboard mutation boundary', () => {
 
     expect(response.status).toBe(200);
     expect(response.body).toEqual([]);
-  });
-
-  test('config page normalizes presets and agents payloads', async () => {
-    const mod = await setup();
-
-    const response = await request(mod.app).get('/config');
-
-    expect(response.status).toBe(200);
-    expect(response.text).toContain('function normalizePresetPayload(payload)');
-    expect(response.text).toContain('function normalizeAgentPayload(payload)');
-    expect(response.text).toContain('presets = normalizePresetPayload(next);');
-    expect(response.text).toContain('allAgents = normalizeAgentPayload(next);');
-    expect(response.text).not.toContain('presets = await r.json();');
-    expect(response.text).not.toContain('allAgents = await r.json();');
-  });
-
-  test('config page guards duplicate agent start submissions', async () => {
-    const mod = await setup();
-
-    const response = await request(mod.app).get('/config');
-
-    expect(response.status).toBe(200);
-    expect(response.text).toContain('let startingAgents = new Set();');
-    expect(response.text).toContain('var isStarting = startingAgents.has(a.name);');
-    expect(response.text).toContain('var canStart = !a.online && isLocal && validFw && !isStarting;');
-    expect(response.text).toContain('if (startingAgents.has(name)) return;');
-    expect(response.text).toContain('startingAgents.add(name);');
-    expect(response.text).toContain('<button class="btn btn-accent" disabled>Starting...</button>');
-    expect(response.text).toContain('startingAgents.delete(name);');
   });
 
   test('dashboard render paths filter malformed array elements before rendering', async () => {

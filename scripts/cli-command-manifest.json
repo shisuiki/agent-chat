@@ -24,7 +24,7 @@
       "helpAssertions": [
         {
           "command": "up",
-          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity", "--transport", "app-server (codex only)"]
+          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity", "--model", "--extra-args", "--transport", "app-server (codex only)"]
         },
         {
           "command": "register-tmux",
@@ -73,7 +73,7 @@
       "helpAssertions": [
         {
           "command": "up",
-          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity"]
+          "mustContain": ["--resume-id", "explicit session UUID to resume for a new backend identity", "--model", "--extra-args"]
         },
         {
           "command": "register-tmux",

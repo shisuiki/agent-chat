@@ -943,8 +943,6 @@ const unreadMessageIndex = {
 const cursors = loadJsonSync('cursors.json', {});
 const servers = loadJsonSync('servers.json', {});
 const agentRuntime = loadJsonSync('agent_runtime.json', {});
-const frameworkPresets = loadJsonSync('framework-presets.json', []);
-function saveFrameworkPresets() { return saveJson('framework-presets.json', frameworkPresets); }
 const localActivitySweepState = loadJsonSync('local_activity_sweep.json', { selectionCursor: 0 });
 let msgCounter = loadJsonSync('.msg_counter', 0);
 const localActivityState = new Map(); // agent -> { lastHash, lastChangeSec, burstStartSec, burstLastSec }
@@ -5051,107 +5049,6 @@ app.post('/api/runtime/push-delivered', (req, res) => {
     return res.json({ ok: true, agent: agentName, ignored: result.ignored });
   }
   res.json({ ok: true, agent: agentName });
-});
-
-// ── Framework Presets CRUD ─────────────────────────────────────────────
-app.get('/api/framework-presets', requireBearer, (_req, res) => {
-  return res.json(frameworkPresets.map(p => ({
-    ...p,
-    apiKey: p.apiKey ? true : null,
-  })));
-});
-
-app.post('/api/framework-presets', requireBearer, (req, res) => {
-  const b = req.body || {};
-  const name = normalizeOptionalText(b.name, 128);
-  if (!name) return res.status(400).json({ error: 'name is required' });
-  let id = 'preset_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
-  for (let i = 0; i < 10 && frameworkPresets.some(p => p.id === id); i++) {
-    id = 'preset_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
-  }
-  if (frameworkPresets.some(p => p.id === id)) return res.status(500).json({ error: 'failed to generate unique preset id' });
-  const extraArgs = normalizeOptionalText(b.extraArgs, 4000) || null;
-  if (extraArgs && SHELL_METACHAR_RE.test(extraArgs)) {
-    return res.status(400).json({ error: 'extraArgs contains disallowed shell characters' });
-  }
-  const apiBaseUrl = normalizeOptionalText(b.apiBaseUrl, 512) || null;
-  if (apiBaseUrl) {
-    try {
-      const parsed = new URL(apiBaseUrl);
-      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('not http(s)');
-      if (parsed.username || parsed.password) throw new Error('credentials in URL');
-    } catch {
-      return res.status(400).json({ error: 'apiBaseUrl must be a valid HTTP(S) URL without embedded credentials' });
-    }
-  }
-  const preset = {
-    id,
-    name,
-    framework: normalizeOptionalText(b.framework, 32) || null,
-    provider: normalizeOptionalText(b.provider, 64) || null,
-    model: normalizeOptionalText(b.model, 256) || null,
-    reasoning: normalizeOptionalText(b.reasoning, 64) || null,
-    extraArgs,
-    apiBaseUrl,
-    apiKey: normalizeOptionalText(b.apiKey, 256) || null,
-  };
-  frameworkPresets.push(preset);
-  if (!saveFrameworkPresets()) {
-    frameworkPresets.pop();
-    return res.status(503).json({ error: 'framework preset persistence failed' });
-  }
-  return res.json({ ok: true, preset: { ...preset, apiKey: preset.apiKey ? true : null } });
-});
-
-app.put('/api/framework-presets/:id', requireBearer, (req, res) => {
-  const idx = frameworkPresets.findIndex(p => p.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'preset not found' });
-  const b = req.body || {};
-  const name = normalizeOptionalText(b.name, 128);
-  if (!name) return res.status(400).json({ error: 'name is required' });
-  const extraArgs = normalizeOptionalText(b.extraArgs, 4000) || null;
-  if (extraArgs && SHELL_METACHAR_RE.test(extraArgs)) {
-    return res.status(400).json({ error: 'extraArgs contains disallowed shell characters' });
-  }
-  const apiBaseUrl = normalizeOptionalText(b.apiBaseUrl, 512) || null;
-  if (apiBaseUrl) {
-    try {
-      const parsed = new URL(apiBaseUrl);
-      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('not http(s)');
-      if (parsed.username || parsed.password) throw new Error('credentials in URL');
-    } catch {
-      return res.status(400).json({ error: 'apiBaseUrl must be a valid HTTP(S) URL without embedded credentials' });
-    }
-  }
-  const previousPreset = frameworkPresets[idx];
-  const nextPreset = {
-    ...previousPreset,
-    name,
-    framework: normalizeOptionalText(b.framework, 32) || null,
-    provider: normalizeOptionalText(b.provider, 64) || null,
-    model: normalizeOptionalText(b.model, 256) || null,
-    reasoning: normalizeOptionalText(b.reasoning, 64) || null,
-    extraArgs,
-    apiBaseUrl,
-    apiKey: normalizeOptionalText(b.apiKey, 256) || previousPreset.apiKey || null,
-  };
-  frameworkPresets[idx] = nextPreset;
-  if (!saveFrameworkPresets()) {
-    frameworkPresets[idx] = previousPreset;
-    return res.status(503).json({ error: 'framework preset persistence failed' });
-  }
-  return res.json({ ok: true, preset: { ...frameworkPresets[idx], apiKey: frameworkPresets[idx].apiKey ? true : null } });
-});
-
-app.delete('/api/framework-presets/:id', requireBearer, (req, res) => {
-  const idx = frameworkPresets.findIndex(p => p.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'preset not found' });
-  const removed = frameworkPresets.splice(idx, 1)[0];
-  if (!saveFrameworkPresets()) {
-    frameworkPresets.splice(idx, 0, removed);
-    return res.status(503).json({ error: 'framework preset persistence failed' });
-  }
-  return res.json({ ok: true, preset: { ...removed, apiKey: removed.apiKey ? true : null } });
 });
 
 // ── Groups CRUD ───────────────────────────────────────────────────────

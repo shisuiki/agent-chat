@@ -1554,43 +1554,6 @@ app.delete('/api/agents/:name', async (req, res) => {
   }
 });
 
-// ── Framework Presets proxy APIs ─────────────────────────────────────
-app.get('/api/framework-presets', async (_req, res) => {
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/framework-presets`);
-    const data = await r.json().catch(() => ({ error: `backend status ${r.status}` }));
-    res.status(r.status).json(data);
-  } catch (e) { res.status(502).json({ error: 'backend unreachable', detail: e.message }); }
-});
-
-app.post('/api/framework-presets', async (req, res) => {
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/framework-presets`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req.body || {}),
-    });
-    const data = await r.json().catch(() => ({ error: `backend status ${r.status}` }));
-    res.status(r.status).json(data);
-  } catch (e) { res.status(502).json({ error: 'backend unreachable', detail: e.message }); }
-});
-
-app.put('/api/framework-presets/:id', async (req, res) => {
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/framework-presets/${encodeURIComponent(req.params.id)}`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req.body || {}),
-    });
-    const data = await r.json().catch(() => ({ error: `backend status ${r.status}` }));
-    res.status(r.status).json(data);
-  } catch (e) { res.status(502).json({ error: 'backend unreachable', detail: e.message }); }
-});
-
-app.delete('/api/framework-presets/:id', async (req, res) => {
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/framework-presets/${encodeURIComponent(req.params.id)}`, { method: 'DELETE' });
-    const data = await r.json().catch(() => ({ error: `backend status ${r.status}` }));
-    res.status(r.status).json(data);
-  } catch (e) { res.status(502).json({ error: 'backend unreachable', detail: e.message }); }
-});
-
 // SSE for queue updates (reuse existing SSE clients, send typed events)
 function queueSnapshot() {
   const items = [];

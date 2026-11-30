@@ -296,6 +296,29 @@ describe('agentchat up --resume-id', () => {
     expect(out).not.toContain(value);
   });
 
+  test('codex resume validation follows a CODEX_HOME whose sessions dir is a symlink', () => {
+    const { agentchatBin, env, tmp, runtimeDir, homeDir, workdir } = setupSandbox();
+    const sessionId = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
+    seedCodexSession(homeDir, workdir, sessionId, 'linked');
+    const agentCodexHome = path.join(tmp, 'codex-linked');
+    mkdirSync(agentCodexHome, { recursive: true });
+    symlinkSync(path.join(homeDir, '.codex', 'sessions'), path.join(agentCodexHome, 'sessions'));
+
+    const out = runCli(agentchatBin, [
+      'up',
+      'linked',
+      workdir,
+      'codex',
+      '--env', `CODEX_HOME=${agentCodexHome}`,
+      '--resume-id',
+      sessionId,
+    ], env);
+
+    const agentDir = path.join(runtimeDir, 'data', 'agents', 'linked');
+    expect(readFileSync(path.join(agentDir, 'resume-id'), 'utf-8').trim()).toBe(sessionId);
+    expect(out).toContain(`Resuming codex session: ${sessionId}`);
+  });
+
   test('claude resume validation accepts sanitized project directory names', () => {
     const { agentchatBin, env, runtimeDir, homeDir, tmuxLog } = setupSandbox();
     const agentName = 'demo-agent';

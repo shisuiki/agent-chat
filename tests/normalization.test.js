@@ -32,11 +32,9 @@ async function importBackend(seed = {}) {
 
   normalizationEnvSnapshot = snapshotEnv([
     'AGENT_CHAT_RUNTIME_DIR',
-    'AGENT_SCOPE_MONITOR_ENABLED',
     'AGENT_JSON_WRITE_BATCH_MS',
   ]);
   process.env.AGENT_CHAT_RUNTIME_DIR = runtimeDir;
-  process.env.AGENT_SCOPE_MONITOR_ENABLED = 'false';
   process.env.AGENT_JSON_WRITE_BATCH_MS = '0';
 
   const backendUrl = pathToFileURL(path.resolve('backend-v2.js')).href;

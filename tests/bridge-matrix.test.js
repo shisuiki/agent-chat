@@ -567,10 +567,10 @@ describe('bridge matrix behavior', () => {
       dedupeKey: 'mcp_missing:alpha',
     });
     await bridge.onSystemInfo({
-      id: 'sys-critical',
-      summary: 'Swap usage is high',
-      alertType: 'swap_high',
-      dedupeKey: 'swap_high',
+      id: 'sys-bridge',
+      summary: 'DM unavailable',
+      alertType: 'bridge_warning',
+      dedupeKey: 'bridge_warning:dm',
     });
 
     expect(bridge.botClient.sendMessage).toHaveBeenCalledTimes(3);
@@ -582,7 +582,7 @@ describe('bridge matrix behavior', () => {
     expect(bridge.botClient.sendMessage).toHaveBeenNthCalledWith(
       3,
       '!info:test',
-      { msgtype: 'm.text', body: 'ℹ️ Swap usage is high' }
+      { msgtype: 'm.text', body: 'ℹ️ DM unavailable' }
     );
   });
 

@@ -1186,36 +1186,4 @@ describe('server delivery path', () => {
     expect(serverModule.getPaneIdleMs('alpha:0.0')).toBeGreaterThanOrEqual(20_000);
   });
 
-  test('dashboard backend proxy route clusters forward to the backend correctly', async () => {
-    runtimeDir = mkdtempSync(path.join(os.tmpdir(), 'agent-chat-server-delivery-test-'));
-    mkdirSync(path.join(runtimeDir, 'logs'), { recursive: true });
-    mkdirSync(path.join(runtimeDir, 'data', 'agents'), { recursive: true });
-    serverModule = await importServer(runtimeDir);
-
-    const seen = [];
-    serverModule.setServerTestHooks({
-      backendFetch: async (url, init = {}) => {
-        seen.push({ url: String(url), method: init.method || 'GET', body: init.body || null });
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ ok: true }),
-          text: async () => '',
-        };
-      },
-    });
-
-    const alertTransition = await request(serverModule.app)
-      .post('/api/alerts/alert_1/transition')
-      .send({ status: 'resolved' });
-
-    expect(alertTransition.status).toBe(200);
-
-    const proxyRequests = seen
-      .map((row) => ({ url: row.url.replace(/^https?:\/\/[^/]+/, ''), method: row.method }))
-      .filter((row) => row.url.startsWith('/api/alerts'));
-    expect(proxyRequests).toEqual([
-      { url: '/api/alerts/alert_1/transition', method: 'POST' },
-    ]);
-  });
 });

@@ -187,10 +187,10 @@ describe('server dashboard mutation boundary', () => {
       },
     });
 
-    const transition = await request(mod.app)
-      .post('/api/alerts/alert_1/transition')
-      .send({ status: 'resolved' });
-    expect(transition.status).toBe(403);
+    const offline = await request(mod.app)
+      .post('/api/agents/alpha/offline')
+      .send({ reason: 'manual-offline' });
+    expect(offline.status).toBe(403);
     expect(seen).toEqual([]);
   });
 
@@ -281,7 +281,6 @@ describe('server dashboard mutation boundary', () => {
   test.each([
     ['/', ['<title>Agent Monitor</title>', 'AGENT MONITOR']],
     ['/agents/alpha', ['<title>Agent Detail · alpha</title>', 'Agent Detail', 'id="tab-settings"']],
-    ['/alerts', ['<title>Alerts</title>', '<h1>ALERTS</h1>']],
     ['/config', ['<title>Config</title>', '<h1>GLOBAL CONFIG</h1>']],
   ])('serves %s as non-cacheable html', async (route, markers) => {
     const mod = await setup();
@@ -334,42 +333,6 @@ describe('server dashboard mutation boundary', () => {
     expect(response.text).toContain('document.hidden ? AGENT_DETAIL_REFRESH_HIDDEN_MS : AGENT_DETAIL_REFRESH_VISIBLE_MS');
     expect(response.text).toContain("window.addEventListener('visibilitychange'");
     expect(response.text).not.toContain('setInterval(refresh, 5000)');
-  });
-
-  test('alerts page guards timestamps and coalesces refreshes', async () => {
-    const mod = await setup();
-
-    const response = await request(mod.app).get('/alerts');
-
-    expect(response.status).toBe(200);
-    expect(response.text).toContain('function isoTime(ts)');
-    expect(response.text).toContain('function scheduleFetchAlerts(delay=0)');
-    expect(response.text).toContain('function alertFilterKey(filters)');
-    expect(response.text).toContain('if(alertsInFlight){alertsRefreshQueued=true;return}');
-    expect(response.text).toContain('window._applyFilters=function(){scheduleFetchAlerts(150)}');
-    expect(response.text).toContain('if(requestFilterKey!==alertFilterKey(currentAlertFilters())){alertsRefreshQueued=true;return}');
-    expect(response.text).toContain('alerts=normalizeAlertsPayload(next);');
-    expect(response.text).not.toContain('new Date(a.firstSeenAt).toISOString()');
-    expect(response.text).not.toContain('new Date(a.lastSeenAt).toISOString()');
-  });
-
-  test('alerts page checks action responses before refreshing or clearing selection', async () => {
-    const mod = await setup();
-
-    const response = await request(mod.app).get('/alerts');
-
-    expect(response.status).toBe(200);
-    expect(response.text).toContain('let alertActionInFlight=false;');
-    expect(response.text).toContain('async function assertAlertActionOk(r,label)');
-    expect(response.text).toContain('if(!r.ok||(payload&&payload.ok===false))');
-    expect(response.text).toContain('if(!selectedId||alertActionInFlight)return;');
-    expect(response.text).toContain("await assertAlertActionOk(r,'alert transition');");
-    expect(response.text).toContain("await assertAlertActionOk(r,'alert note');");
-    expect(response.text).toContain("await assertAlertActionOk(r,'alert delete');");
-    expect(response.text).toContain("reportAlertActionError('alert transition',e)");
-    expect(response.text).toContain("reportAlertActionError('alert note',e)");
-    expect(response.text).toContain("reportAlertActionError('alert delete',e)");
-    expect(response.text).toContain('selectedId=null;');
   });
 
   test('monitor normalizes queue and reminder payload arrays', async () => {
@@ -491,20 +454,6 @@ describe('server dashboard mutation boundary', () => {
     expect(response.body).toEqual([]);
   });
 
-  test('alert stats payloads are normalized on alerts and monitor pages', async () => {
-    const mod = await setup();
-
-    const alerts = await request(mod.app).get('/alerts');
-    const monitor = await request(mod.app).get('/');
-
-    expect(alerts.status).toBe(200);
-    expect(monitor.status).toBe(200);
-    expect(alerts.text).toContain('function normalizeAlertStats(payload)');
-    expect(monitor.text).toContain('function normalizeAlertStats(payload)');
-    expect(alerts.text).toContain('const s=normalizeAlertStats(await r.json());');
-    expect(monitor.text).toContain('const s=normalizeAlertStats(await r.json());');
-  });
-
   test('config page normalizes presets and agents payloads', async () => {
     const mod = await setup();
 
@@ -537,24 +486,6 @@ describe('server dashboard mutation boundary', () => {
   test('dashboard render paths filter malformed array elements before rendering', async () => {
     const mod = await setup();
 
-    const [monitor, alerts, detail] = await Promise.all([
-      request(mod.app).get('/'),
-      request(mod.app).get('/alerts'),
-      request(mod.app).get('/agents/alpha'),
-    ]);
-
-    expect(monitor.status).toBe(200);
-    expect(alerts.status).toBe(200);
-    expect(detail.status).toBe(200);
-    expect(monitor.text).toContain("payload.filter(function(item) { return item && typeof item === 'object'; })");
-    expect(alerts.text).toContain('function normalizeAlertsPayload(payload)');
-    expect(detail.text).toContain('function normalizeObjectArray(payload)');
-    expect(detail.text).toContain('function normalizeDmMessagesPayload(payload)');
-  });
-
-  test('monitor alert badge and detail DM history coalesce overlapping refreshes', async () => {
-    const mod = await setup();
-
     const [monitor, detail] = await Promise.all([
       request(mod.app).get('/'),
       request(mod.app).get('/agents/alpha'),
@@ -562,9 +493,16 @@ describe('server dashboard mutation boundary', () => {
 
     expect(monitor.status).toBe(200);
     expect(detail.status).toBe(200);
-    expect(monitor.text).toContain('let alertBadgeInFlight=false;');
-    expect(monitor.text).toContain('let alertBadgeQueued=false;');
-    expect(monitor.text).toContain('if(alertBadgeInFlight){alertBadgeQueued=true;return}');
+    expect(monitor.text).toContain("payload.filter(function(item) { return item && typeof item === 'object'; })");
+    expect(detail.text).toContain('function normalizeObjectArray(payload)');
+    expect(detail.text).toContain('function normalizeDmMessagesPayload(payload)');
+  });
+
+  test('detail DM history coalesces overlapping refreshes', async () => {
+    const mod = await setup();
+
+    const detail = await request(mod.app).get('/agents/alpha');
+    expect(detail.status).toBe(200);
     expect(detail.text).toContain('let dmHistoryInFlight = false;');
     expect(detail.text).toContain('let dmHistoryQueued = false;');
     expect(detail.text).toContain('if (dmHistoryInFlight) { dmHistoryQueued = true; return false; }');
@@ -594,7 +532,6 @@ describe('server dashboard mutation boundary', () => {
   test.each([
     '/',
     '/agents/alpha',
-    '/alerts',
   ])('guards dashboard EventSource setup for %s', async (route) => {
     const mod = await setup();
 
@@ -610,7 +547,6 @@ describe('server dashboard mutation boundary', () => {
     const renderFiles = [
       'lib/dashboard/render/agent-detail-page.js',
       'lib/dashboard/render/monitor-page.js',
-      'lib/dashboard/render/alerts-page.js',
     ];
 
     for (const file of renderFiles) {

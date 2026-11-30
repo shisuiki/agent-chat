@@ -223,7 +223,6 @@ function validateRouteAuth(fileName, source, route, expectedAuth) {
     'requireBearer',
     'requireAgentToken',
     'requireBridgeSecret',
-    '_alertTransitionAuth',
     'authorizeMessageDetailAccess(req',
     'authorizeAgentCredential(req',
     'isLocalRequest(req)',
@@ -254,8 +253,6 @@ function validateRouteAuth(fileName, source, route, expectedAuth) {
       return has('requireAgentToken') ? null : `${fileName}:${route.line} ${routeKey(route)} expected requireAgentToken`;
     case 'bridge-secret':
       return has('requireBridgeSecret') ? null : `${fileName}:${route.line} ${routeKey(route)} expected requireBridgeSecret`;
-    case 'bearer-or-agent-token':
-      return has('_alertTransitionAuth') ? null : `${fileName}:${route.line} ${routeKey(route)} expected _alertTransitionAuth`;
     case 'bearer-or-agent-token-inline':
       if (!has('getBearerToken(req)')) return `${fileName}:${route.line} ${routeKey(route)} expected getBearerToken(req) bearer branch`;
       return has('requireAgentToken') ? null : `${fileName}:${route.line} ${routeKey(route)} expected requireAgentToken fallback`;

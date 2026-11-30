@@ -126,40 +126,24 @@ systemctl status agent-chat-stable-autodeploy --no-pager
 
 ### Bearer Token
 - Set via `API_TOKEN` env var
-- Required for admin routes (alert management)
+- Required for admin routes (agent management)
 - Pass as `Authorization: Bearer <token>`
 
 ### Agent Token
 - Per-agent token at `<stateDir>/agent-token`
-- Required for agent-specific routes (runtime, alert transitions for assigned alerts)
+- Required for agent-specific routes (runtime and inbox)
 - Pass as `X-Agent-Token: <token>` header
 - Mode controlled by `AGENTCHAT_AGENT_TOKEN_MODE`: `hard` (enforce), `audit` (log only), `off` (disabled)
-
-## Alert System
-
-Alerts are ingested automatically from system events or manually via `POST /api/system/info` with `alertType`/`dedupeKey`.
-
-**Statuses:** `open` → `acknowledged` → `assigned` → `resolved` (terminal); `suppressed` → `open`/`assigned`
-
-**Auto-resolution:** Recovery events auto-resolve matching alerts:
-- `mcp_recovered` → resolves `mcp_missing`
-- `server_online` → resolves `server_offline`
-- `swap_clear` → resolves `swap_high`
-- `agent_recovered` → resolves `agent_blocked`
-
-**Dashboard:** Available at `/alerts` on the web server (port 8084).
 
 ## Health Checks
 - Backend health: `curl --noproxy '*' http://127.0.0.1:8090/health`
 - Web dashboard: `curl --noproxy '*' http://127.0.0.1:8084/`
 - Attachment staging: `POST /api/media/stage` (200 expected)
 - Bridge must be connected to SSE and online in Matrix.
-- Alert stats: `GET /api/alerts/stats` (requires bearer)
 
 ## Architecture Snapshot
-- `backend-v2.js` (`:8090`): agents/groups/messages/alerts/cursors + API
-- `server.js` (`:8084`): queue + web monitor + alert dashboard
+- `backend-v2.js` (`:8090`): agents/groups/messages/cursors + API
+- `server.js` (`:8084`): queue + web monitor
 - `bridge-matrix.js`: Matrix <-> backend bridge (ACL-gated bot commands)
 - `mcp-server.js`: per-agent MCP entrypoint
 - `push-relay.js`: tmux notification delivery daemon
-- `lib/alert-store.js`: alert ticket management

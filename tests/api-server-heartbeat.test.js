@@ -446,81 +446,6 @@ describe('server heartbeat api', () => {
     expect(servers.body[0].online).toBe(false);
     expect(agents['agent-a'].online).toBe(false);
     expect(agents['agent-a'].offlineReason).toBe('server-offline:s1');
-
-    const alerts = await request(context.app).get('/api/alerts?status=open&alertType=server_offline');
-    expect(alerts.status).toBe(200);
-    expect(alerts.body).toEqual([
-      expect.objectContaining({
-        alertType: 'server_offline',
-        dedupeKey: 'server_offline:s1',
-        severity: 'critical',
-        sourceAgent: 's1',
-        summary: "Remote server 's1' is offline",
-        actionable: true,
-        owner: 'remote-runtime',
-        runbook: 'docs/runbooks/remote-server-offline.md',
-        impact: 'remote agents on this server are marked offline and direct push delivery is unavailable until the relay recovers',
-        recoveryCondition: 'the next accepted heartbeat from this server auto-resolves this alert',
-        correlation: expect.objectContaining({
-          dedupeKey: 'server_offline:s1',
-          serverId: 's1',
-          affectedAgents: ['agent-a'],
-        }),
-      }),
-    ]);
-    expect(alerts.body[0].detail).toContain('Affected agents: agent-a');
-    expect(alerts.body[0].detail).toContain('Runbook:');
-    expect(alerts.body[0].detail).toContain('Recovery condition:');
-  });
-
-  test('heartbeat recovery resolves only the matching server outage alert', async () => {
-    context = await createBackendTestContext('api-server-heartbeat-test-', baseSeed({
-      agents: {
-        'agent-a': makeAgent('agent-a', { online: false, server: 's1' }),
-        'agent-b': makeAgent('agent-b', { online: false, server: 's2' }),
-      },
-      env: {
-        AGENT_HEARTBEAT_TTL_MS: '100',
-      },
-    }));
-
-    await postHeartbeat(context.app, {
-      server: 's1',
-      instanceId: 'inst-1',
-      bootTs: 1000,
-      agents: ['agent-a'],
-      sessions: ['agent-a:0.0'],
-    });
-    await postHeartbeat(context.app, {
-      server: 's2',
-      instanceId: 'inst-2',
-      bootTs: 1000,
-      agents: ['agent-b'],
-      sessions: ['agent-b:0.0'],
-    });
-    await sleep(200);
-    await request(context.app).get('/api/servers');
-
-    const openBefore = await request(context.app).get('/api/alerts?status=open&alertType=server_offline');
-    expect(openBefore.body.map((alert) => alert.dedupeKey).sort()).toEqual(['server_offline:s1', 'server_offline:s2']);
-
-    await postHeartbeat(context.app, {
-      server: 's1',
-      instanceId: 'inst-3',
-      bootTs: 3000,
-      agents: ['agent-a'],
-      sessions: ['agent-a:0.0'],
-    });
-
-    const openAfter = await request(context.app).get('/api/alerts?status=open&alertType=server_offline');
-    expect(openAfter.body.map((alert) => alert.dedupeKey)).toEqual(['server_offline:s2']);
-    const resolved = await request(context.app).get('/api/alerts?status=resolved&alertType=server_offline');
-    expect(resolved.body).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        dedupeKey: 'server_offline:s1',
-        resolvedBy: 'system',
-      }),
-    ]));
   });
 
   test('keeps a server online when heartbeats renew before ttl expiry', async () => {
@@ -595,10 +520,6 @@ describe('server heartbeat api', () => {
         components: {
           servers: expect.objectContaining({ status: 'healthy', total: 2, online: 2 }),
           agents: expect.objectContaining({ status: 'healthy', total: 2, online: 2 }),
-          alerts: expect.objectContaining({
-            status: 'healthy',
-            actionable: expect.objectContaining({ total: 0, critical: 0, warning: 0 }),
-          }),
         },
       },
     });
@@ -629,59 +550,6 @@ describe('server heartbeat api', () => {
       components: {
         servers: expect.objectContaining({ status: 'unknown', total: 0 }),
         agents: expect.objectContaining({ status: 'unknown', total: 0 }),
-      },
-    });
-  });
-
-  test('summarizes actionable alert backlog without changing top-level ok', async () => {
-    context = await createBackendTestContext('api-server-heartbeat-test-', baseSeed());
-
-    await request(context.app).post('/api/system/info')
-      .send({ summary: 'MCP missing', full: 'warn detail', alertType: 'mcp_missing', dedupeKey: 'mcp_missing:alpha', sourceAgent: 'alpha' });
-    let health = await request(context.app).get('/health');
-    expect(health.status).toBe(200);
-    expect(health.body.ok).toBe(true);
-    expect(health.body.health).toMatchObject({
-      status: 'degraded',
-      components: {
-        alerts: expect.objectContaining({
-          status: 'degraded',
-          actionable: expect.objectContaining({ total: 1, critical: 0, warning: 1 }),
-        }),
-      },
-    });
-
-    await request(context.app).post('/api/system/info')
-      .send({ summary: 'Swap high diagnostic', full: 'missing action fields', alertType: 'swap_high', dedupeKey: 'swap_high:diagnostic' });
-    health = await request(context.app).get('/health');
-    expect(health.body.health.components.alerts).toMatchObject({
-      status: 'degraded',
-      actionable: expect.objectContaining({ total: 1, critical: 0, warning: 1 }),
-    });
-
-    await request(context.app).post('/api/system/info')
-      .send({ summary: 'Server offline', full: 'critical detail', alertType: 'server_offline', dedupeKey: 'server_offline:s1', sourceAgent: 's1' });
-    health = await request(context.app).get('/health');
-    expect(health.body.health).toMatchObject({
-      status: 'unhealthy',
-      components: {
-        alerts: expect.objectContaining({
-          status: 'unhealthy',
-          actionable: expect.objectContaining({ total: 2, critical: 1, warning: 1 }),
-        }),
-      },
-    });
-
-    const critical = (await request(context.app).get('/api/alerts?alertType=server_offline')).body[0];
-    await request(context.app).post(`/api/alerts/${critical.id}/transition`).send({ status: 'suppressed' });
-    health = await request(context.app).get('/health');
-    expect(health.body.health).toMatchObject({
-      status: 'degraded',
-      components: {
-        alerts: expect.objectContaining({
-          status: 'degraded',
-          actionable: expect.objectContaining({ total: 1, critical: 0, warning: 1 }),
-        }),
       },
     });
   });
@@ -873,15 +741,6 @@ describe('server heartbeat api', () => {
     expect(agents.a1.online).toBe(false);
     expect(agents.a2.online).toBe(false);
     expect(agents.a3.online).toBe(true);
-
-    const alerts = await request(context.app).get('/api/alerts?status=open&alertType=server_offline');
-    expect(alerts.body).toEqual([
-      expect.objectContaining({
-        dedupeKey: 'server_offline:s1',
-        sourceAgent: 's1',
-      }),
-    ]);
-    expect(alerts.body[0].detail).toContain('Affected agents: a1, a2');
   });
 
   test('enables maintenance mode and forces the server offline', async () => {
@@ -906,9 +765,6 @@ describe('server heartbeat api', () => {
     expect(maintenance.body.server.maintenance).toBe(true);
     expect(maintenance.body.server.online).toBe(false);
     expect(readJson(agentsPath(context.runtimeDir))['agent-a'].online).toBe(false);
-
-    const alerts = await request(context.app).get('/api/alerts?status=open&alertType=server_offline');
-    expect(alerts.body).toEqual([]);
   });
 
   test('ignores heartbeats during maintenance while still updating lastSeen', async () => {

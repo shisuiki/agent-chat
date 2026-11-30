@@ -187,10 +187,10 @@ describe('server dashboard mutation boundary', () => {
       },
     });
 
-    const create = await request(mod.app)
-      .post('/api/task-graphs')
-      .send({ owner: 'operator' });
-    expect(create.status).toBe(403);
+    const transition = await request(mod.app)
+      .post('/api/alerts/alert_1/transition')
+      .send({ status: 'resolved' });
+    expect(transition.status).toBe(403);
     expect(seen).toEqual([]);
   });
 
@@ -280,9 +280,8 @@ describe('server dashboard mutation boundary', () => {
 
   test.each([
     ['/', ['<title>Agent Monitor</title>', 'AGENT MONITOR']],
-    ['/agents/alpha', ['<title>Agent Detail · alpha</title>', 'Agent Detail', 'id="supervisor-audit-history"']],
+    ['/agents/alpha', ['<title>Agent Detail · alpha</title>', 'Agent Detail', 'id="tab-settings"']],
     ['/alerts', ['<title>Alerts</title>', '<h1>ALERTS</h1>']],
-    ['/tasks', ['<title>Tasks</title>', '<h1>TASKS</h1>']],
     ['/config', ['<title>Config</title>', '<h1>GLOBAL CONFIG</h1>']],
   ])('serves %s as non-cacheable html', async (route, markers) => {
     const mod = await setup();
@@ -306,19 +305,6 @@ describe('server dashboard mutation boundary', () => {
     expect(response.text).toContain('const IDLE_THRESHOLD_SEC = 45;');
   });
 
-  test('agent detail tasks tab uses the detail agent without overwriting explicit URL state', async () => {
-    const mod = await setup();
-
-    const response = await request(mod.app).get('/agents/alpha');
-
-    expect(response.status).toBe(200);
-    expect(response.text).toContain("const savedAssignee = storageGet(taskFilterStorage, 'task_filter_assignee');");
-    expect(response.text).toContain("!u.searchParams.has('assignee')");
-    expect(response.text).toContain('!savedAssignee');
-    expect(response.text).toContain("storageSet(taskFilterStorage, 'task_filter_assignee', agent);");
-    expect(response.text).not.toContain('monitoredAgent.name');
-  });
-
   test('agent detail page guards browser storage access', async () => {
     const mod = await setup();
 
@@ -329,7 +315,6 @@ describe('server dashboard mutation boundary', () => {
     expect(response.text).toContain('function storageGet(store, key');
     expect(response.text).toContain('function storageSet(store, key, value)');
     expect(response.text).toContain("const dmStorage = safeStorage('localStorage');");
-    expect(response.text).toContain("const taskFilterStorage = safeStorage('sessionStorage');");
     expect(response.text).not.toMatch(/\b(?:localStorage|sessionStorage)\.(?:getItem|setItem|removeItem|clear)\b/);
   });
 
@@ -552,20 +537,16 @@ describe('server dashboard mutation boundary', () => {
   test('dashboard render paths filter malformed array elements before rendering', async () => {
     const mod = await setup();
 
-    const [monitor, tasks, alerts, detail] = await Promise.all([
+    const [monitor, alerts, detail] = await Promise.all([
       request(mod.app).get('/'),
-      request(mod.app).get('/tasks'),
       request(mod.app).get('/alerts'),
       request(mod.app).get('/agents/alpha'),
     ]);
 
     expect(monitor.status).toBe(200);
-    expect(tasks.status).toBe(200);
     expect(alerts.status).toBe(200);
     expect(detail.status).toBe(200);
     expect(monitor.text).toContain("payload.filter(function(item) { return item && typeof item === 'object'; })");
-    expect(monitor.text).toContain('function normalizeNewAgentPresetPayload(payload)');
-    expect(tasks.text).toContain("if(!item||typeof item!=='object')return null;");
     expect(alerts.text).toContain('function normalizeAlertsPayload(payload)');
     expect(detail.text).toContain('function normalizeObjectArray(payload)');
     expect(detail.text).toContain('function normalizeDmMessagesPayload(payload)');
@@ -588,69 +569,6 @@ describe('server dashboard mutation boundary', () => {
     expect(detail.text).toContain('let dmHistoryQueued = false;');
     expect(detail.text).toContain('if (dmHistoryInFlight) { dmHistoryQueued = true; return false; }');
     expect(detail.text).toContain('dmMessages = normalizeDmMessagesPayload(data);');
-  });
-
-  test('task dashboards bound and coalesce task list refreshes', async () => {
-    const mod = await setup();
-
-    const tasks = await request(mod.app).get('/tasks');
-    const detail = await request(mod.app).get('/agents/alpha');
-
-    expect(tasks.status).toBe(200);
-    expect(detail.status).toBe(200);
-    expect(tasks.text).toContain('const TASK_LIST_LIMIT=200;');
-    expect(tasks.text).toContain('function taskListUrl(filters)');
-    expect(tasks.text).toContain('function taskFilterKey(filters)');
-    expect(tasks.text).toContain("p.set('limit',String(TASK_LIST_LIMIT));");
-    expect(tasks.text).toContain('if(refreshInFlight){refreshQueued=true;return}');
-    expect(tasks.text).toContain('if(requestFilterKey!==taskFilterKey(getFilters())){refreshQueued=true;return}');
-    expect(tasks.text).toContain('const nextTasks=normalizeTaskPayload(await r.json());');
-    expect(tasks.text).toContain('taskCache=nextTasks;');
-    expect(detail.text).toContain('const TASK_LIST_LIMIT = 200;');
-    expect(detail.text).toContain('function taskListUrl(filterVal)');
-    expect(detail.text).toContain('function currentTaskListFilterValue()');
-    expect(detail.text).toContain('if (requestFilterKey !== taskListFilterKey(currentTaskListFilterValue()))');
-    expect(detail.text).toContain("p.set('limit', String(TASK_LIST_LIMIT));");
-    expect(detail.text).toContain('if (taskListInFlight) { taskListRefreshQueued = true; return; }');
-    expect(detail.text).toContain('const nextTasks = normalizeTaskPayload(await r.json());');
-    expect(detail.text).toContain('taskListCache = nextTasks;');
-    expect(detail.text).not.toContain("filterVal ? '/api/tasks?assignee=' + encodeURIComponent(filterVal) : '/api/tasks'");
-  });
-
-  test('task dashboards preserve drafts and guard in-flight task actions', async () => {
-    const mod = await setup();
-
-    const tasks = await request(mod.app).get('/tasks');
-    const detail = await request(mod.app).get('/agents/alpha');
-
-    expect(tasks.status).toBe(200);
-    expect(detail.status).toBe(200);
-    expect(tasks.text).toContain('const taskActionInFlight=new Set();');
-    expect(tasks.text).toContain("function taskActionKey(id,action){return String(id)+'::'+action}");
-    expect(tasks.text).toContain('const pendingTaskStatusById=new Map();');
-    expect(tasks.text).toContain('function currentTaskCommentDraft(id)');
-    expect(tasks.text).toContain('const commentDraft=currentTaskCommentDraft(task.id);');
-    expect(tasks.text).toContain('const selectedStatus=pendingTaskStatusById.get(task.id)||task.status;');
-    expect(tasks.text).toContain('if(nextInput)nextInput.value=commentDraft;');
-    expect(tasks.text).toContain("if(detailId===id&&liveInput)liveInput.value='';");
-    expect(tasks.text).toContain("isTaskActionInFlight(task.id,'comment')?' disabled':''");
-    expect(tasks.text).toContain("if(isTaskActionInFlight(id,action))return;");
-    expect(tasks.text).toContain('setTaskActionInFlight(id,action,true);');
-    expect(tasks.text).toContain('setTaskActionInFlight(id,action,false);');
-    expect(tasks.text).toContain('await refresh();');
-    expect(detail.text).toContain('const taskActionInFlight = new Set();');
-    expect(detail.text).toContain("function taskActionKey(id, action) { return String(id) + '::' + action; }");
-    expect(detail.text).toContain('const pendingTaskStatusById = new Map();');
-    expect(detail.text).toContain('function currentTaskCommentDraft(id)');
-    expect(detail.text).toContain('const commentDraft = currentTaskCommentDraft(task.id);');
-    expect(detail.text).toContain('const selectedStatus = pendingTaskStatusById.get(task.id) || task.status;');
-    expect(detail.text).toContain('if (nextInput) nextInput.value = commentDraft;');
-    expect(detail.text).toContain("if (taskDetailViewId === id && liveInput) liveInput.value = '';");
-    expect(detail.text).toContain("isTaskActionInFlight(task.id, 'comment') ? ' disabled' : ''");
-    expect(detail.text).toContain('if (isTaskActionInFlight(id, action)) return;');
-    expect(detail.text).toContain('setTaskActionInFlight(id, action, true);');
-    expect(detail.text).toContain('setTaskActionInFlight(id, action, false);');
-    expect(detail.text).toContain('await taskListRefresh();');
   });
 
   test('agent detail save refresh preserves newer dirty edits', async () => {
@@ -677,7 +595,6 @@ describe('server dashboard mutation boundary', () => {
     '/',
     '/agents/alpha',
     '/alerts',
-    '/tasks',
   ])('guards dashboard EventSource setup for %s', async (route) => {
     const mod = await setup();
 
@@ -694,7 +611,6 @@ describe('server dashboard mutation boundary', () => {
       'lib/dashboard/render/agent-detail-page.js',
       'lib/dashboard/render/monitor-page.js',
       'lib/dashboard/render/alerts-page.js',
-      'lib/dashboard/render/tasks-page.js',
     ];
 
     for (const file of renderFiles) {
@@ -708,17 +624,6 @@ describe('server dashboard mutation boundary', () => {
     expect(helper).toContain('function safeStorage(name)');
     expect(helper).toContain("typeof EventSource !== 'function'");
     expect(helper).toContain("new EventSource('/api/stream')");
-  });
-
-  test('monitor task SSE handlers do not require task-page globals', async () => {
-    const mod = await setup();
-
-    const response = await request(mod.app).get('/');
-
-    expect(response.status).toBe(200);
-    expect(response.text).toContain("typeof activeTab !== 'undefined'");
-    expect(response.text).toContain("typeof taskListRefresh === 'function'");
-    expect(response.text).not.toContain("if (activeTab === 'tasks') taskListRefresh();");
   });
 
   test('monitor initial message load requests a bounded page', async () => {
@@ -773,18 +678,8 @@ describe('server dashboard mutation boundary', () => {
     expect(response.text).not.toContain('const res = detailRespRaw.value;\n      if (!res.ok) return;');
   });
 
-  test('redirects agent audit page to the detail audit hash', async () => {
-    const mod = await setup();
-
-    const response = await request(mod.app).get('/agents/alpha/audit');
-
-    expect(response.status).toBe(302);
-    expect(response.headers.location).toBe('/agents/alpha#audit');
-  });
-
   test.each([
     '/agents/bad.name',
-    '/agents/bad.name/audit',
   ])('rejects invalid agent name for %s', async (route) => {
     const mod = await setup();
 

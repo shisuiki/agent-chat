@@ -38,6 +38,26 @@ describe('push relay dispatch', () => {
     expect(text).toContain('send_message(to="human-op"');
   });
 
+  test('group-originated human messages are answered in the group, not by DM to the sender', async () => {
+    seedRelayState({
+      localAgentNames: ['alpha'],
+      agents: [{ name: 'human-op', tmux: 'human-op:0.0' }],
+      mcpSessions: ['alpha'],
+    });
+
+    const text = await buildNotification('alpha', {
+      from: 'human-op',
+      type: 'human',
+      group: 'ops',
+      summary: '@alpha can you check the build?',
+      source: 'matrix',
+      trustLevel: 'external',
+    });
+
+    expect(text).toContain('post(group="ops"');
+    expect(text).not.toContain('send_message(to=');
+  });
+
   test('Matrix external human message uses "(via Matrix)" without operator claim', async () => {
     seedRelayState({
       localAgentNames: ['alpha'],

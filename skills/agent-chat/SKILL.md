@@ -70,25 +70,9 @@ If your MCP schema has not refreshed yet, fallback is direct backend API:
 ### Agent lifecycle
 ```bash
 agentchat up <name> <path> [claude|codex] [--fresh] [--attach] [--model <model>] [--extra-args "..."]
-agentchat up-v1 <name> [claude|codex] [--project <path>] [--project-mode copy|symlink] [--fresh] [--attach]
 agentchat down <name> [--kill] [--timeout <sec>]
 agentchat ls
 agentchat send <target-pane> "<message>"
-```
-
-### V1 project management
-```bash
-agentchat project <agent> add <name> <source-path> [--mode copy|symlink]
-agentchat project <agent> remove <name>
-agentchat project <agent> list
-```
-
-### Task graph orchestration
-```bash
-agentchat graph create <file.json>
-agentchat graph list
-agentchat graph show <id>
-agentchat graph delete <id>
 ```
 
 ### Admin
@@ -118,7 +102,6 @@ agentchat update --service-status
 agentchat service <pause|resume|restart|status> [--profile local|remote|all]
 agentchat verify-remote [--agent <name>]
 agentchat audit
-agentchat benchmark
 agentchat maintain [--dry-run]
 agentchat prune-agents [--older-than-days <n>] [--apply]
 agentchat sync-skills [--check]
@@ -143,12 +126,12 @@ systemctl status agent-chat-stable-autodeploy --no-pager
 
 ### Bearer Token
 - Set via `API_TOKEN` env var
-- Required for admin routes (task creation, alert management, supervisor control)
+- Required for admin routes (alert management)
 - Pass as `Authorization: Bearer <token>`
 
 ### Agent Token
 - Per-agent token at `<stateDir>/agent-token`
-- Required for agent-specific routes (runtime, task transitions, alert transitions for assigned alerts)
+- Required for agent-specific routes (runtime, alert transitions for assigned alerts)
 - Pass as `X-Agent-Token: <token>` header
 - Mode controlled by `AGENTCHAT_AGENT_TOKEN_MODE`: `hard` (enforce), `audit` (log only), `off` (disabled)
 
@@ -174,12 +157,9 @@ Alerts are ingested automatically from system events or manually via `POST /api/
 - Alert stats: `GET /api/alerts/stats` (requires bearer)
 
 ## Architecture Snapshot
-- `backend-v2.js` (`:8090`): agents/groups/messages/tasks/alerts/cursors + API
+- `backend-v2.js` (`:8090`): agents/groups/messages/alerts/cursors + API
 - `server.js` (`:8084`): queue + web monitor + alert dashboard
 - `bridge-matrix.js`: Matrix <-> backend bridge (ACL-gated bot commands)
 - `mcp-server.js`: per-agent MCP entrypoint
 - `push-relay.js`: tmux notification delivery daemon
 - `lib/alert-store.js`: alert ticket management
-- `lib/task-store.js`: task management
-- `lib/task-graph.js`: DAG-based task orchestration
-- `lib/supervisor-action-engine.js`: LLM-based focus audit with nudge/escalation

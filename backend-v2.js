@@ -7,7 +7,6 @@ import {
   openSync,
   readFileSync,
   readSync,
-  readdirSync,
   renameSync,
   rmSync,
   statSync,
@@ -23,17 +22,11 @@ import { promisify } from 'util';
 import os from 'os';
 
 import { BLOCK_PATTERNS as LOCAL_BLOCK_PATTERNS, BLOCK_TIER_HARD, BLOCK_TIER_SOFT, BLOCK_TIER_TRANSIENT } from './lib/blocked-patterns.js';
-import { createTaskGraphStore } from './lib/task-graph.js';
-import { createTaskStore } from './lib/task-store.js';
-import { createSupervisorSnapshotStore } from './lib/supervisor-snapshot-store.js';
-import { createSupervisorActionEngine } from './lib/supervisor-action-engine.js';
 import { createAlertStore, RECOVERY_MAP as ALERT_RECOVERY_MAP } from './lib/alert-store.js';
 import {
   authorizeAgentCredential as authorizeAgentCredentialAdapter,
-  authorizeSubconsciousEventIngest as authorizeSubconsciousEventIngestAdapter,
   buildAgentTokenReadiness as buildAgentTokenReadinessAdapter,
   buildServerCredentialReadiness as buildServerCredentialReadinessAdapter,
-  canAccessPrivilegedSubconsciousDetail as canAccessPrivilegedSubconsciousDetailAdapter,
   checkAgentToken as checkAgentTokenAdapter,
   createApiAuthMiddleware,
   createRequireAgentToken,
@@ -50,23 +43,12 @@ import { buildFlowHealth } from './lib/backend/flow-health.js';
 import { buildFleetInventory } from './lib/backend/fleet-classifier.js';
 import { createSseAdapter } from './lib/backend/sse-adapter.js';
 import { createJsonStorage } from './lib/backend/storage-adapter.js';
-import { createSupervisorLifecycleManager, killTmuxSession as killSupervisorTmux } from './lib/supervisor-lifecycle-manager.js';
-import { provisionSupervisorAgent, buildSupervisorAgentRecord } from './lib/supervisor-provisioning.js';
 import { AgentStateMachine, deriveStateFromLegacy, agentExpectsMcp } from './lib/agent-state.js';
 import { assertRuntimeDir, isLocalAgentServer, resolveLocalServerId } from './lib/runtime-dir-guard.js';
 import { enforceStartupConfig } from './lib/startup-config.js';
 import { NotificationRouter } from './lib/notification-router.js';
-import { readV1AgentManifest, defaultAgentchatHomeDir, allAgentHomeRoots } from './lib/agent-home-v1.js';
+import { allAgentHomeRoots } from './lib/agent-state-dir.js';
 import { detectPaneBusyState } from './lib/pane-activity.js';
-import {
-  buildUpstreamClaudeSubconsciousPaths,
-  bootstrapUpstreamClaudeSubconsciousAgent,
-  readUpstreamClaudeSubconsciousState,
-  startUpstreamClaudeSubconsciousSession,
-  syncUpstreamClaudeSubconsciousPreTool,
-  syncUpstreamClaudeSubconsciousStop,
-  syncUpstreamClaudeSubconsciousUserPrompt,
-} from './lib/upstream-claude-subconscious.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.dirname(__filename);
@@ -103,6 +85,10 @@ const USER_RUNTIME_DIR = Number.isFinite(USER_UID) ? `/run/user/${USER_UID}` : n
 const USER_DBUS_SESSION_BUS = USER_RUNTIME_DIR ? `unix:path=${USER_RUNTIME_DIR}/bus` : null;
 const CORS_ALLOWED_ORIGIN = (process.env.FRP_API_ORIGIN || 'https://agentchat.example.com').trim();
 const HEARTBEAT_TTL_MS = Number.parseInt(process.env.AGENT_HEARTBEAT_TTL_MS || '90000', 10);
+// Agents driven by a per-agent `codex app-server` host instead of a tmux pane. Their
+// presence comes from host heartbeats (POST /api/agents/:name/host-heartbeat), not tmux.
+const HOST_TRANSPORT = 'codex-app-server';
+const HOST_HEARTBEAT_TTL_MS = Number.parseInt(process.env.AGENT_HOST_HEARTBEAT_TTL_MS || String(HEARTBEAT_TTL_MS), 10);
 const SERVER_SWEEP_INTERVAL_MS = Number.parseInt(process.env.AGENT_SERVER_SWEEP_INTERVAL_MS || '15000', 10);
 const HUMAN_SUMMARY_LIMIT = Number.parseInt(process.env.HUMAN_SUMMARY_LIMIT || '50', 10);
 const RULE_PUSH_ACK_TIMEOUT_MS = Number.parseInt(process.env.AGENT_RULE_PUSH_ACK_TIMEOUT_MS || '90000', 10);
@@ -127,7 +113,6 @@ const SWAP_ALERT_CLEAR_PCT = Number.isFinite(SWAP_ALERT_CLEAR_PCT_RAW)
   : Math.max(0, SWAP_ALERT_THRESHOLD_PCT - 5);
 const AGENT_SCOPE_MONITOR_ENABLED = (process.env.AGENT_SCOPE_MONITOR_ENABLED || 'true').trim().toLowerCase() !== 'false';
 const AGENT_SCOPE_SWEEP_INTERVAL_MS = Number.parseInt(process.env.AGENT_SCOPE_SWEEP_INTERVAL_MS || '5000', 10);
-const SUPERVISOR_LIFECYCLE_SWEEP_INTERVAL_MS = Number.parseInt(process.env.SUPERVISOR_LIFECYCLE_SWEEP_INTERVAL_MS || '60000', 10);
 const AGENT_SCOPE_ALERT_COOLDOWN_MS = Number.parseInt(process.env.AGENT_SCOPE_ALERT_COOLDOWN_MS || '60000', 10);
 const AGENT_SCOPE_ALERT_CLEAR_RATIO_RAW = Number.parseFloat(process.env.AGENT_SCOPE_ALERT_CLEAR_RATIO || '0.85');
 const AGENT_SCOPE_ALERT_CLEAR_RATIO = Number.isFinite(AGENT_SCOPE_ALERT_CLEAR_RATIO_RAW)
@@ -147,16 +132,10 @@ const AGENT_TMUX_MISSING_ALERT_GRACE_MS = Number.parseInt(process.env.AGENT_TMUX
 const AGENT_TMUX_MISSING_ALERT_MAX_AGE_MS = Number.parseInt(process.env.AGENT_TMUX_MISSING_ALERT_MAX_AGE_MS || '900000', 10);
 const AGENT_COMPACT_SUMMARY_MAX = Number.parseInt(process.env.AGENT_COMPACT_SUMMARY_MAX || '180', 10);
 const AGENT_COMPACT_RUNTIME_DEDUPE_MS = Number.parseInt(process.env.AGENT_COMPACT_RUNTIME_DEDUPE_MS || '120000', 10);
-const SUBCONSCIOUS_EVENT_HISTORY_LIMIT = Number.parseInt(process.env.SUBCONSCIOUS_EVENT_HISTORY_LIMIT || '2000', 10);
-const SUBCONSCIOUS_EVENT_AGENT_LIMIT = Number.parseInt(process.env.SUBCONSCIOUS_EVENT_AGENT_LIMIT || '500', 10);
 const BACKEND_STARTUP_OPTIONAL_ENV = [
   {
     name: 'AGENT_CHAT_DASHBOARD_TOKEN',
     description: 'Non-local dashboard mutations will remain unavailable unless this token is configured.',
-  },
-  {
-    name: 'AGENTCHAT_SUBCONSCIOUS_EVENT_TOKEN',
-    description: 'Subconscious event webhook bearer auth is disabled unless this token is configured.',
   },
 ];
 const SERVER_MAINTENANCE_IDS = new Set(
@@ -287,7 +266,6 @@ const {
   loadJsonSync,
   saveJson: storageSaveJson,
   flushAllPendingJsonWrites,
-  loadJsonlTailSync,
 } = jsonStorage;
 const forcedJsonSaveFailures = new Map();
 
@@ -360,29 +338,6 @@ function normalizeAgentName(value) {
   return trimmed;
 }
 
-function normalizeAgentModelVersion(value) {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (trimmed.length > 32) return null;
-  return trimmed;
-}
-
-function normalizeLayoutVersion(value) {
-  if (value === null || value === undefined) return null;
-  const n = Number.parseInt(value, 10);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return n;
-}
-
-function normalizeAgentId(value) {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(trimmed)) return null;
-  return trimmed;
-}
-
 function normalizeOptionalText(value, maxLen = 4000) {
   if (value === null) return null;
   if (typeof value !== 'string') return null;
@@ -451,12 +406,6 @@ function normalizeBoolean(value) {
   return null;
 }
 
-function normalizePositiveInt(value, fallback, min = 1) {
-  const n = Number.parseInt(value, 10);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(min, n);
-}
-
 function normalizeBlockedTier(value, fallback = null) {
   const n = Number.parseInt(value, 10);
   if (n === BLOCK_TIER_TRANSIENT || n === BLOCK_TIER_SOFT || n === BLOCK_TIER_HARD) return n;
@@ -479,97 +428,6 @@ function blockedTierDebounceThreshold(tier) {
     default:
       return 2;
   }
-}
-
-function normalizeNonNegativeInt(value, fallback = 0) {
-  const n = Number.parseInt(value, 10);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(0, n);
-}
-
-function normalizeProvider(value) {
-  const raw = String(value || '').trim().toLowerCase();
-  if (['deepseek', 'qwen', 'openai', 'openai-compatible'].includes(raw)) return raw;
-  return 'deepseek';
-}
-
-function normalizeProviderOrNull(value) {
-  const raw = normalizeOptionalText(value, 64);
-  if (!raw) return null;
-  const lower = raw.toLowerCase();
-  if (['deepseek', 'qwen', 'openai', 'openai-compatible'].includes(lower)) return lower;
-  return null;
-}
-
-function defaultCompatibleEndpoint(provider) {
-  switch (provider) {
-    case 'deepseek':
-      return 'https://api.deepseek.com/v1/chat/completions';
-    case 'qwen':
-      return 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions';
-    case 'openai':
-      return 'https://api.openai.com/v1/chat/completions';
-    default:
-      return 'https://api.deepseek.com/v1/chat/completions';
-  }
-}
-
-function defaultCompatibleModel(provider) {
-  switch (provider) {
-    case 'deepseek':
-      return 'deepseek-chat';
-    case 'qwen':
-      return 'qwen-plus';
-    case 'openai':
-      return 'gpt-4.1-mini';
-    default:
-      return 'deepseek-chat';
-  }
-}
-
-function normalizeCompatibleEndpoint(baseOrEndpoint, defaultEndpoint) {
-  const raw = normalizeOptionalText(baseOrEndpoint, 2048);
-  if (!raw) return defaultEndpoint;
-  if (raw.endsWith('/chat/completions')) return raw;
-  if (raw.endsWith('/')) return `${raw}chat/completions`;
-  return `${raw}/chat/completions`;
-}
-
-function normalizeCompatibleEndpointOrNull(baseOrEndpoint) {
-  const raw = normalizeOptionalText(baseOrEndpoint, 2048);
-  if (!raw) return null;
-  return normalizeCompatibleEndpoint(raw, raw);
-}
-
-function normalizeJsonText(raw) {
-  const text = String(raw || '').trim();
-  if (!text) return '';
-  if (text.startsWith('{') && text.endsWith('}')) return text;
-  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence && fence[1]) return fence[1].trim();
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start >= 0 && end > start) return text.slice(start, end + 1);
-  return text;
-}
-
-function normalizeManagedProjects(value) {
-  if (!Array.isArray(value)) return [];
-  const out = [];
-  const seen = new Set();
-  for (const row of value) {
-    if (!row || typeof row !== 'object') continue;
-    const name = normalizeOptionalText(row.name, 128);
-    const projectPath = normalizeWorkspacePath(row.path);
-    if (!name || !projectPath) continue;
-    const source = normalizeOptionalText(row.source, 64) || 'unknown';
-    const originPath = normalizeWorkspacePath(row.originPath) || null;
-    const key = `${name}\n${projectPath}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ name, path: projectPath, source, originPath });
-  }
-  return out;
 }
 
 function normalizeHumanMeta(value, options = {}) {
@@ -602,135 +460,7 @@ function mergeHumanMeta(existingValue, nextValue) {
   return out;
 }
 
-function normalizeIsoTimestamp(value) {
-  const raw = normalizeOptionalText(value, 128);
-  if (!raw) return null;
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) return null;
-  return new Date(ms).toISOString();
-}
-
-function normalizeTaskStatus(value) {
-  const raw = normalizeOptionalText(value, 32);
-  if (!raw) return null;
-  const lower = raw.toLowerCase();
-  if (['active', 'waiting', 'blocked', 'done'].includes(lower)) return lower;
-  return null;
-}
-
-function normalizeAgentTask(value, fallbackOwner = null) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const status = normalizeTaskStatus(value.status);
-  if (!status) return null;
-  const owner = normalizeAgentName(value.owner) || normalizeAgentName(fallbackOwner) || normalizeOptionalText(value.owner, 128);
-  const updatedAt = normalizeIsoTimestamp(value.updated_at);
-  const heartbeatAt = normalizeIsoTimestamp(value.heartbeat_at);
-  const waitingReason = normalizeOptionalText(value.waiting_reason, 2000);
-  const waitingUntil = normalizeIsoTimestamp(value.waiting_until);
-  const id = normalizeOptionalText(value.id, 256);
-  if (!id || !owner || !updatedAt || !heartbeatAt) return null;
-  if (status === 'waiting') {
-    if (!waitingReason || !waitingUntil) return null;
-  }
-  return {
-    id,
-    owner,
-    status,
-    updated_at: updatedAt,
-    heartbeat_at: heartbeatAt,
-    waiting_reason: status === 'waiting' ? waitingReason : null,
-    waiting_until: status === 'waiting' ? waitingUntil : null,
-  };
-}
-
 const SHELL_METACHAR_RE = /[;&|`$(){}!\\<>]/;
-
-function normalizeRuntimeProfileRole(value) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const framework = normalizeOptionalText(value.framework, 32);
-  const provider = normalizeOptionalText(value.provider, 64);
-  const rawModel = normalizeOptionalText(value.model, 256);
-  const model = rawModel && SHELL_METACHAR_RE.test(rawModel) ? null : rawModel;
-  const reasoning = normalizeOptionalText(value.reasoning, 64);
-  const rawExtraArgs = normalizeOptionalText(value.extraArgs, 4000);
-  const extraArgs = rawExtraArgs && SHELL_METACHAR_RE.test(rawExtraArgs) ? null : rawExtraArgs;
-  const rawApiBaseUrl = normalizeOptionalText(value.apiBaseUrl, 512);
-  let apiBaseUrl = null;
-  if (rawApiBaseUrl) {
-    try {
-      const parsed = new URL(rawApiBaseUrl);
-      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('not http(s)');
-      if (parsed.username || parsed.password) throw new Error('credentials in URL');
-      apiBaseUrl = rawApiBaseUrl;
-    } catch { apiBaseUrl = null; }
-  }
-  const apiKey = normalizeOptionalText(value.apiKey, 256);
-  if (!framework && !provider && !model && !reasoning && !extraArgs && !apiBaseUrl && !apiKey) return null;
-  return {
-    framework: framework || null,
-    provider: provider || null,
-    model: model || null,
-    reasoning: reasoning || null,
-    ...(extraArgs ? { extraArgs } : {}),
-    ...(apiBaseUrl ? { apiBaseUrl } : {}),
-    ...(apiKey ? { apiKey } : {}),
-  };
-}
-
-function normalizeRuntimeProfile(value) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const primary = normalizeRuntimeProfileRole(value.primary);
-  const supervisor = normalizeRuntimeProfileRole(value.supervisor);
-  if (!primary && !supervisor) return null;
-  return {
-    primary: primary || null,
-    supervisor: supervisor || null,
-  };
-}
-
-function mergeRuntimeProfileApiKeys(newProfile, existingProfile) {
-  if (!newProfile) return newProfile;
-  for (const role of ['primary', 'supervisor']) {
-    if (newProfile[role] && !newProfile[role].apiKey && existingProfile && existingProfile[role] && existingProfile[role].apiKey) {
-      newProfile[role] = { ...newProfile[role], apiKey: existingProfile[role].apiKey };
-    }
-  }
-  return newProfile;
-}
-
-function redactRuntimeProfileSecrets(profile) {
-  if (!profile) return profile;
-  const redacted = { ...profile };
-  for (const role of ['primary', 'supervisor']) {
-    if (redacted[role] && redacted[role].apiKey) {
-      redacted[role] = { ...redacted[role], apiKey: true };
-    }
-  }
-  return redacted;
-}
-
-function normalizeLooseAgentName(value) {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (!/^[A-Za-z0-9._-]+$/.test(trimmed)) return null;
-  return normalizeAgentName(trimmed);
-}
-
-function normalizeSubconsciousHook(value) {
-  const hook = normalizeOptionalText(value, 120);
-  if (!hook) return null;
-  return hook;
-}
-
-function normalizeEventTs(value) {
-  const n = Number.parseInt(value, 10);
-  if (!Number.isFinite(n) || n <= 0) return Date.now();
-  return n;
-}
 
 function msgSeq(id) {
   if (typeof id !== 'string') return 0;
@@ -870,128 +600,6 @@ function emitRuntimeCompactEvent(agentName, payload = {}) {
   return { ok: true, event };
 }
 
-function buildSubconsciousEvent(body = {}) {
-  const agent = normalizeLooseAgentName(body.agent);
-  if (!agent) return null;
-  const ts = normalizeEventTs(body.ts);
-  return {
-    id: `subconscious_${ts}_${agent}_${Math.random().toString(36).slice(2, 8)}`,
-    ts,
-    source: normalizeOptionalText(body.source, 120) || 'claude-subconscious-v1',
-    agent,
-    hook: normalizeSubconsciousHook(body.hook),
-    hookEventName: normalizeSubconsciousHook(body.hookEventName),
-    sessionId: normalizeOptionalText(body.sessionId, 256),
-    transcriptPath: normalizeOptionalText(body.transcriptPath, 4096),
-    toolName: normalizeOptionalText(body.toolName, 128),
-    promptPreview: normalizeOptionalText(body.promptPreview, 1200),
-    summary: normalizeOptionalText(body.summary, 600),
-    lettaAgentId: normalizeOptionalText(body.lettaAgentId, 256),
-    lettaStateFile: normalizeWorkspacePath(body.lettaStateFile),
-    resolutionSource: normalizeOptionalText(body.resolutionSource, 64),
-    backendMode: normalizeOptionalText(body.backendMode, 64),
-    subconsciousEnabled: body.subconsciousEnabled === true
-      ? true
-      : (body.subconsciousEnabled === false ? false : null),
-    guidancePresent: body.guidancePresent === true
-      ? true
-      : (body.guidancePresent === false ? false : null),
-    guidanceConfigured: body.guidanceConfigured === true
-      ? true
-      : (body.guidanceConfigured === false ? false : null),
-    guidanceInjected: body.guidanceInjected === true
-      ? true
-      : (body.guidanceInjected === false ? false : null),
-    guidanceSource: normalizeOptionalText(body.guidanceSource, 64),
-    guidancePreview: normalizeOptionalText(body.guidancePreview, 320),
-    runtimeInvoked: body.runtimeInvoked === true
-      ? true
-      : (body.runtimeInvoked === false ? false : null),
-    runtimeProvider: normalizeOptionalText(body.runtimeProvider, 64),
-    runtimeModel: normalizeOptionalText(body.runtimeModel, 128),
-    runtimeLatencyMs: normalizePositiveInt(body.runtimeLatencyMs, null),
-    runtimeError: normalizeOptionalText(body.runtimeError, 600),
-    upstreamUserPromptAttempted: body.upstreamUserPromptAttempted === true
-      ? true
-      : (body.upstreamUserPromptAttempted === false ? false : null),
-    upstreamUserPromptStatus: normalizeOptionalText(body.upstreamUserPromptStatus, 64),
-    upstreamUserPromptBlockedReason: normalizeOptionalText(body.upstreamUserPromptBlockedReason, 600),
-    upstreamUserPromptMessageSent: body.upstreamUserPromptMessageSent === true
-      ? true
-      : (body.upstreamUserPromptMessageSent === false ? false : null),
-    upstreamUserPromptConversationId: normalizeOptionalText(body.upstreamUserPromptConversationId, 256),
-    upstreamUserPromptTranscriptPath: normalizeWorkspacePath(body.upstreamUserPromptTranscriptPath),
-    upstreamUserPromptSyncStateFile: normalizeWorkspacePath(body.upstreamUserPromptSyncStateFile),
-    upstreamUserPromptScriptPath: normalizeWorkspacePath(body.upstreamUserPromptScriptPath),
-    upstreamUserPromptTranscriptLineCount: normalizeNonNegativeInt(body.upstreamUserPromptTranscriptLineCount, null),
-    upstreamUserPromptLastProcessedIndexBefore: normalizeNonNegativeInt(body.upstreamUserPromptLastProcessedIndexBefore, null),
-    upstreamUserPromptLastProcessedIndexAfter: normalizeNonNegativeInt(body.upstreamUserPromptLastProcessedIndexAfter, null),
-    upstreamPreToolAttempted: body.upstreamPreToolAttempted === true
-      ? true
-      : (body.upstreamPreToolAttempted === false ? false : null),
-    upstreamPreToolStatus: normalizeOptionalText(body.upstreamPreToolStatus, 64),
-    upstreamPreToolBlockedReason: normalizeOptionalText(body.upstreamPreToolBlockedReason, 600),
-    upstreamPreToolInjected: body.upstreamPreToolInjected === true
-      ? true
-      : (body.upstreamPreToolInjected === false ? false : null),
-    upstreamPreToolConversationId: normalizeOptionalText(body.upstreamPreToolConversationId, 256),
-    upstreamPreToolSyncStateFile: normalizeWorkspacePath(body.upstreamPreToolSyncStateFile),
-    upstreamPreToolScriptPath: normalizeWorkspacePath(body.upstreamPreToolScriptPath),
-    upstreamPreToolNewMessageCount: normalizeNonNegativeInt(body.upstreamPreToolNewMessageCount, null),
-    upstreamPreToolChangedBlockCount: normalizeNonNegativeInt(body.upstreamPreToolChangedBlockCount, null),
-    upstreamPreToolLastSeenMessageIdBefore: normalizeOptionalText(body.upstreamPreToolLastSeenMessageIdBefore, 256),
-    upstreamPreToolLastSeenMessageIdAfter: normalizeOptionalText(body.upstreamPreToolLastSeenMessageIdAfter, 256),
-    upstreamPreToolBlockLabelCount: normalizeNonNegativeInt(body.upstreamPreToolBlockLabelCount, null),
-    upstreamStopAttempted: body.upstreamStopAttempted === true
-      ? true
-      : (body.upstreamStopAttempted === false ? false : null),
-    upstreamStopStatus: normalizeOptionalText(body.upstreamStopStatus, 64),
-    upstreamStopBlockedReason: normalizeOptionalText(body.upstreamStopBlockedReason, 600),
-    upstreamStopMessageSent: body.upstreamStopMessageSent === true
-      ? true
-      : (body.upstreamStopMessageSent === false ? false : null),
-    upstreamStopConversationId: normalizeOptionalText(body.upstreamStopConversationId, 256),
-    upstreamStopTranscriptPath: normalizeWorkspacePath(body.upstreamStopTranscriptPath),
-    upstreamStopSyncStateFile: normalizeWorkspacePath(body.upstreamStopSyncStateFile),
-    upstreamStopScriptPath: normalizeWorkspacePath(body.upstreamStopScriptPath),
-    upstreamStopTranscriptMessageCount: normalizeNonNegativeInt(body.upstreamStopTranscriptMessageCount, null),
-    upstreamStopNewMessageCount: normalizeNonNegativeInt(body.upstreamStopNewMessageCount, null),
-  };
-}
-
-function appendSubconsciousEvent(event) {
-  const list = subconsciousEventsByAgent.get(event.agent) || [];
-  list.push(event);
-  if (list.length > SUBCONSCIOUS_EVENT_AGENT_LIMIT) {
-    subconsciousEventsByAgent.set(event.agent, list.slice(list.length - SUBCONSCIOUS_EVENT_AGENT_LIMIT));
-  } else {
-    subconsciousEventsByAgent.set(event.agent, list);
-  }
-  try {
-    appendFileSync(SUBCONSCIOUS_EVENT_LOG, JSON.stringify(event) + '\n');
-  } catch (e) {
-    console.error(`Failed to append subconscious event log: ${e.message}`);
-  }
-  broadcastSSE('subconscious_event', event);
-}
-
-function getSubconsciousEvents(agentName, limit = 120) {
-  const rows = subconsciousEventsByAgent.get(agentName) || [];
-  const n = Math.max(1, Math.min(Number(limit) || 120, SUBCONSCIOUS_EVENT_AGENT_LIMIT));
-  return rows.slice(-n);
-}
-
-const SUBCONSCIOUS_RUNTIME_HOOKS = ['UserPromptSubmit', 'PreToolUse'];
-
-function safeReadJsonFile(filePath, fallback = {}) {
-  try {
-    if (!filePath || !existsSync(filePath)) return fallback;
-    return JSON.parse(readFileSync(filePath, 'utf-8'));
-  } catch {
-    return fallback;
-  }
-}
-
 function safeWriteJsonFile(filePath, payload) {
   if (!filePath) return false;
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1004,1286 +612,6 @@ function safeWriteJsonFile(filePath, payload) {
     try { unlinkSync(tmpPath); } catch {}
     console.warn(`Failed to write JSON ${filePath}: ${error?.message || error}`);
     return false;
-  }
-}
-
-function detectInstalledSubconsciousHooks(settingsPath) {
-  if (!settingsPath || !existsSync(settingsPath)) return [];
-  const settings = safeReadJsonFile(settingsPath, {});
-  const hooksRoot = (settings && typeof settings.hooks === 'object' && settings.hooks) ? settings.hooks : {};
-  const installed = [];
-  for (const hookName of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop']) {
-    const rows = Array.isArray(hooksRoot[hookName]) ? hooksRoot[hookName] : [];
-    const hasManagedEntry = rows.some((entry) => {
-      const hooks = Array.isArray(entry?.hooks) ? entry.hooks : [];
-      return hooks.some((row) => typeof row?.command === 'string' && row.command.includes('hook-entry.mjs'));
-    });
-    if (hasManagedEntry) installed.push(hookName);
-  }
-  return installed;
-}
-
-function defaultSubconsciousMemoryStore(agentName) {
-  return {
-    schemaVersion: 1,
-    kind: 'local-episodic-journal',
-    retrievalStrategy: 'keyword-overlap-recency',
-    agent: agentName,
-    entryLimit: 80,
-    retrievalLimit: 4,
-    episodes: [],
-    lastStoredAt: null,
-    lastStoredEpisodeId: null,
-    lastRetrievedAt: null,
-    lastRetrievedQuery: null,
-    lastRetrievedIds: [],
-    updatedAt: null,
-  };
-}
-
-function defaultSubconsciousConversationStore(agentName) {
-  return {
-    schemaVersion: 1,
-    kind: 'claude-jsonl-session-journal',
-    agent: agentName,
-    sessionLimit: 24,
-    currentSessionId: null,
-    currentTranscriptPath: null,
-    currentConversationUpdatedAt: null,
-    lastSyncedAt: null,
-    sessions: [],
-    updatedAt: null,
-  };
-}
-
-function normalizeSubconsciousMemoryEpisode(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const id = normalizeOptionalText(raw.id, 128);
-  const at = normalizeOptionalText(raw.at, 128);
-  const hook = normalizeOptionalText(raw.hook, 120);
-  const promptPreview = normalizeOptionalText(raw.promptPreview, 320);
-  const toolName = normalizeOptionalText(raw.toolName, 120);
-  const summary = normalizeOptionalText(raw.summary, 600);
-  const guidance = normalizeOptionalText(raw.guidance, 2000);
-  const keywords = Array.isArray(raw.keywords)
-    ? raw.keywords
-      .map((item) => normalizeOptionalText(item, 64))
-      .filter(Boolean)
-      .slice(0, 32)
-    : [];
-  if (!id || !at) return null;
-  return {
-    id,
-    at,
-    hook: hook || null,
-    promptPreview: promptPreview || '',
-    toolName: toolName || null,
-    summary: summary || '',
-    guidance: guidance || '',
-    keywords,
-  };
-}
-
-function normalizeSubconsciousConversationTurn(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const role = normalizeOptionalText(raw.role, 32);
-  const at = normalizeOptionalText(raw.at, 128);
-  const preview = normalizeOptionalText(raw.preview, 320);
-  if (!role || !preview) return null;
-  return {
-    role,
-    at: at || null,
-    preview,
-  };
-}
-
-function normalizeSubconsciousConversationSession(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const sessionId = normalizeOptionalText(raw.sessionId, 200);
-  const transcriptPath = normalizeWorkspacePath(raw.transcriptPath);
-  if (!sessionId && !transcriptPath) return null;
-  return {
-    sessionId: sessionId || null,
-    transcriptPath: transcriptPath || null,
-    transcriptExists: raw.transcriptExists === true,
-    transcriptLineCount: normalizeNonNegativeInt(raw.transcriptLineCount, 0),
-    eventCount: normalizeNonNegativeInt(raw.eventCount, 0),
-    userTurnCount: normalizeNonNegativeInt(raw.userTurnCount, 0),
-    assistantTurnCount: normalizeNonNegativeInt(raw.assistantTurnCount, 0),
-    startedAt: normalizeOptionalText(raw.startedAt, 128),
-    updatedAt: normalizeOptionalText(raw.updatedAt, 128),
-    lastEventAt: normalizeOptionalText(raw.lastEventAt, 128),
-    lastHook: normalizeOptionalText(raw.lastHook, 120),
-    lastToolName: normalizeOptionalText(raw.lastToolName, 120),
-    lastRuntimeAt: normalizeOptionalText(raw.lastRuntimeAt, 128),
-    lastRuntimeProvider: normalizeOptionalText(raw.lastRuntimeProvider, 64),
-    lastRuntimeModel: normalizeOptionalText(raw.lastRuntimeModel, 128),
-    latestUserText: normalizeOptionalText(raw.latestUserText, 320) || '',
-    latestAssistantText: normalizeOptionalText(raw.latestAssistantText, 320) || '',
-    latestGuidancePreview: normalizeOptionalText(raw.latestGuidancePreview, 320) || '',
-    latestGuidanceAt: normalizeOptionalText(raw.latestGuidanceAt, 128),
-    latestGuidanceSource: normalizeOptionalText(raw.latestGuidanceSource, 64),
-    recentTurns: Array.isArray(raw.recentTurns)
-      ? raw.recentTurns.map((row) => normalizeSubconsciousConversationTurn(row)).filter(Boolean).slice(-8)
-      : [],
-  };
-}
-
-function resolveSubconsciousMemoryState(agentName, stateDir, runtimeMeta) {
-  if (!stateDir) return { path: null, store: defaultSubconsciousMemoryStore(agentName) };
-  const configuredPath = normalizeWorkspacePath(runtimeMeta?.memoryStore?.path);
-  const memoryPath = configuredPath || path.join(stateDir, 'subconscious', 'memory.json');
-  const base = defaultSubconsciousMemoryStore(agentName);
-  const raw = safeReadJsonFile(memoryPath, {});
-  const entryLimit = normalizePositiveInt(raw?.entryLimit, base.entryLimit);
-  const retrievalLimit = normalizePositiveInt(raw?.retrievalLimit, base.retrievalLimit);
-  const episodes = Array.isArray(raw?.episodes)
-    ? raw.episodes
-      .map((row) => normalizeSubconsciousMemoryEpisode(row))
-      .filter(Boolean)
-      .slice(-entryLimit)
-    : [];
-  const store = {
-    schemaVersion: 1,
-    kind: normalizeOptionalText(raw?.kind, 128) || base.kind,
-    retrievalStrategy: normalizeOptionalText(raw?.retrievalStrategy, 128) || base.retrievalStrategy,
-    agent: normalizeOptionalText(raw?.agent, 128) || agentName,
-    entryLimit,
-    retrievalLimit,
-    episodes,
-    lastStoredAt: normalizeOptionalText(raw?.lastStoredAt, 128),
-    lastStoredEpisodeId: normalizeOptionalText(raw?.lastStoredEpisodeId, 128),
-    lastRetrievedAt: normalizeOptionalText(raw?.lastRetrievedAt, 128),
-    lastRetrievedQuery: normalizeOptionalText(raw?.lastRetrievedQuery, 600),
-    lastRetrievedIds: Array.isArray(raw?.lastRetrievedIds)
-      ? raw.lastRetrievedIds.map((item) => normalizeOptionalText(item, 128)).filter(Boolean).slice(0, retrievalLimit)
-      : [],
-    updatedAt: normalizeOptionalText(raw?.updatedAt, 128),
-  };
-  if (!existsSync(memoryPath)) safeWriteJsonFile(memoryPath, store);
-  return { path: memoryPath, store };
-}
-
-function resolveSubconsciousConversationState(agentName, stateDir, runtimeMeta) {
-  if (!stateDir) return { path: null, store: defaultSubconsciousConversationStore(agentName) };
-  const configuredPath = normalizeWorkspacePath(runtimeMeta?.conversationStore?.path);
-  const conversationPath = configuredPath || path.join(stateDir, 'subconscious', 'conversations.json');
-  const base = defaultSubconsciousConversationStore(agentName);
-  const raw = safeReadJsonFile(conversationPath, {});
-  const sessionLimit = normalizePositiveInt(raw?.sessionLimit, base.sessionLimit);
-  const sessions = Array.isArray(raw?.sessions)
-    ? raw.sessions
-      .map((row) => normalizeSubconsciousConversationSession(row))
-      .filter(Boolean)
-      .slice(-sessionLimit)
-    : [];
-  const store = {
-    schemaVersion: 1,
-    kind: normalizeOptionalText(raw?.kind, 128) || base.kind,
-    agent: normalizeOptionalText(raw?.agent, 128) || agentName,
-    sessionLimit,
-    currentSessionId: normalizeOptionalText(raw?.currentSessionId, 200)
-      || sessions[sessions.length - 1]?.sessionId
-      || null,
-    currentTranscriptPath: normalizeWorkspacePath(raw?.currentTranscriptPath)
-      || sessions[sessions.length - 1]?.transcriptPath
-      || null,
-    currentConversationUpdatedAt: normalizeOptionalText(raw?.currentConversationUpdatedAt, 128)
-      || sessions[sessions.length - 1]?.updatedAt
-      || null,
-    lastSyncedAt: normalizeOptionalText(raw?.lastSyncedAt, 128),
-    sessions,
-    updatedAt: normalizeOptionalText(raw?.updatedAt, 128),
-  };
-  if (!existsSync(conversationPath)) safeWriteJsonFile(conversationPath, store);
-  return { path: conversationPath, store };
-}
-
-function writeSubconsciousMemoryStore(memoryState) {
-  if (!memoryState?.path || !memoryState?.store) return false;
-  memoryState.store.updatedAt = new Date().toISOString();
-  return safeWriteJsonFile(memoryState.path, memoryState.store);
-}
-
-function writeSubconsciousConversationStore(conversationState) {
-  if (!conversationState?.path || !conversationState?.store) return false;
-  conversationState.store.updatedAt = new Date().toISOString();
-  return safeWriteJsonFile(conversationState.path, conversationState.store);
-}
-
-function mergeUpstreamDirectReuse(existing = []) {
-  const merged = [];
-  const seen = new Set();
-  for (const item of [
-    ...(Array.isArray(existing) ? existing : []),
-    'Subconscious.af prompt source',
-    'agent_config.ts Letta bootstrap/config',
-    'conversation_utils.ts durable conversation bookkeeping',
-    'conversation_utils.ts real session/conversation lifecycle',
-    'sync_letta_memory.ts UserPromptSubmit prompt-send source',
-    'pretool_sync.ts PreToolUse mid-workflow sync',
-    'send_messages_to_letta.ts Stop transcript/send flow',
-    'transcript_utils.ts transcript formatting/parser source',
-  ]) {
-    const text = normalizeOptionalText(item, 160);
-    if (!text || seen.has(text)) continue;
-    seen.add(text);
-    merged.push(text);
-  }
-  return merged;
-}
-
-function deriveUpstreamNotifyDecision(blocker, agentId, model) {
-  const text = normalizeOptionalText(blocker, 1200);
-  if (!text) return null;
-  if (/model-unknown/i.test(text)) {
-    const bits = [];
-    if (agentId) bits.push(`bound Letta agent ${agentId}`);
-    if (model) bits.push(`current model ${model}`);
-    const scope = bits.length ? `${bits.join(' / ')} ` : '';
-    return `Choose a Letta-served model/config for ${scope}that accepts conversation message sends; current notify step returns model-unknown.`;
-  }
-  return 'Decide the external Letta model/config required for conversation message sends to succeed on the bound agent.';
-}
-
-function buildSubconsciousUpstreamContract(stateDir, workdir, runtimeMeta, letta, conversationState = null) {
-  const upstreamPaths = buildUpstreamClaudeSubconsciousPaths(stateDir);
-  const upstreamMeta = (runtimeMeta?.upstream && typeof runtimeMeta.upstream === 'object') ? runtimeMeta.upstream : {};
-  const upstreamState = readUpstreamClaudeSubconsciousState(stateDir);
-  const lettaUpstream = (letta?.upstream && typeof letta.upstream === 'object') ? letta.upstream : {};
-  const runtimeUpstreamSession = (upstreamMeta.session && typeof upstreamMeta.session === 'object') ? upstreamMeta.session : {};
-  const lettaUpstreamSession = (lettaUpstream.session && typeof lettaUpstream.session === 'object') ? lettaUpstream.session : {};
-  const runtimeUpstreamUserPrompt = (upstreamMeta.userPrompt && typeof upstreamMeta.userPrompt === 'object') ? upstreamMeta.userPrompt : {};
-  const lettaUpstreamUserPrompt = (lettaUpstream.userPrompt && typeof lettaUpstream.userPrompt === 'object') ? lettaUpstream.userPrompt : {};
-  const runtimeUpstreamPreTool = (upstreamMeta.preTool && typeof upstreamMeta.preTool === 'object') ? upstreamMeta.preTool : {};
-  const lettaUpstreamPreTool = (lettaUpstream.preTool && typeof lettaUpstream.preTool === 'object') ? lettaUpstream.preTool : {};
-  const runtimeUpstreamStop = (upstreamMeta.stop && typeof upstreamMeta.stop === 'object') ? upstreamMeta.stop : {};
-  const lettaUpstreamStop = (lettaUpstream.stop && typeof lettaUpstream.stop === 'object') ? lettaUpstream.stop : {};
-  const conversationStore = (conversationState?.store && typeof conversationState.store === 'object') ? conversationState.store : {};
-  const conversationSessions = Array.isArray(conversationStore.sessions) ? conversationStore.sessions : [];
-  const directReuse = mergeUpstreamDirectReuse(upstreamMeta.directReuse);
-  const config = (upstreamState.config && typeof upstreamState.config === 'object') ? upstreamState.config : {};
-  const conversations = (upstreamState.conversations && typeof upstreamState.conversations === 'object') ? upstreamState.conversations : {};
-  const readDurableUpstreamSession = (sessionId) => {
-    const normalizedSessionId = normalizeOptionalText(sessionId, 200);
-    const mappedConversation = normalizedSessionId ? conversations[normalizedSessionId] : null;
-    const mappedConversationId = typeof mappedConversation === 'string'
-      ? mappedConversation
-      : normalizeOptionalText(mappedConversation?.conversationId, 256);
-    const sessionStateFile = normalizeWorkspacePath(
-      normalizedSessionId && upstreamPaths.durableStateDir
-        ? path.join(upstreamPaths.durableStateDir, `session-${normalizedSessionId}.json`)
-        : null
-    );
-    const sessionState = safeReadJsonFile(sessionStateFile, {});
-    const lastProcessedIndexRaw = Number(sessionState?.lastProcessedIndex);
-    const lastSeenMessageId = normalizeOptionalText(sessionState?.lastSeenMessageId, 256);
-    const lastBlockValues = (sessionState?.lastBlockValues && typeof sessionState.lastBlockValues === 'object')
-      ? sessionState.lastBlockValues
-      : null;
-    return {
-      sessionId: normalizedSessionId,
-      sessionStateFile,
-      sessionState,
-      conversationId: normalizeOptionalText(sessionState?.conversationId, 256) || mappedConversationId || null,
-      lastProcessedIndex: Number.isFinite(lastProcessedIndexRaw) ? lastProcessedIndexRaw : null,
-      lastSeenMessageId,
-      lastBlockValues,
-      hasLastBlockValues: Boolean(lastBlockValues),
-      blockLabelCount: lastBlockValues ? Object.keys(lastBlockValues).length : null,
-      sessionStartedAt: normalizeOptionalText(sessionState?.startedAt, 128) || null,
-    };
-  };
-  const boundAgentId = normalizeOptionalText(
-    letta?.agentId
-      || letta?.lettaAgentId
-      || lettaUpstream.agentId
-      || upstreamMeta.agentId,
-    256,
-  );
-  const importedAgentId = normalizeOptionalText(config.agentId, 256);
-  const agentId = boundAgentId || importedAgentId;
-  const apiKeyConfigured = Boolean(normalizeOptionalText(process.env.LETTA_API_KEY, 4096));
-  const lettaBaseUrl = normalizeOptionalText(process.env.LETTA_BASE_URL, 2048) || 'https://api.letta.com';
-  const conversationCurrentSessionId = normalizeOptionalText(
-    conversationStore.currentSessionId
-      || conversationSessions[conversationSessions.length - 1]?.sessionId,
-    200,
-  );
-  const currentSessionId = normalizeOptionalText(
-    lettaUpstreamSession.sessionId
-      || runtimeUpstreamSession.sessionId
-      || conversationCurrentSessionId,
-    200,
-  );
-  const currentSessionDurable = readDurableUpstreamSession(currentSessionId);
-  const currentSessionStateFile = currentSessionDurable.sessionStateFile
-    || normalizeWorkspacePath(lettaUpstreamSession.sessionStateFile)
-    || normalizeWorkspacePath(runtimeUpstreamSession.sessionStateFile)
-    || null;
-  const currentSessionState = currentSessionDurable.sessionState;
-  const currentConversationId = normalizeOptionalText(
-    currentSessionDurable.conversationId
-      || lettaUpstreamSession.conversationId
-      || runtimeUpstreamSession.conversationId,
-    256,
-  );
-  const sessionEstablished = Boolean(currentSessionId && currentConversationId);
-  const rawNotify = (lettaUpstreamSession.notify && typeof lettaUpstreamSession.notify === 'object')
-    ? lettaUpstreamSession.notify
-    : ((runtimeUpstreamSession.notify && typeof runtimeUpstreamSession.notify === 'object') ? runtimeUpstreamSession.notify : {});
-  const notifyBlockedReason = normalizeOptionalText(rawNotify.blockedReason, 1200);
-  const notifyStatus = normalizeOptionalText(rawNotify.status, 64)
-    || (normalizeBoolean(rawNotify.messageSent) === true ? 'sent' : null)
-    || (notifyBlockedReason ? 'blocked' : null)
-    || (normalizeBoolean(rawNotify.attempted) === true ? 'attempted' : null)
-    || 'not-attempted';
-  const rawUserPrompt = (lettaUpstreamUserPrompt && typeof lettaUpstreamUserPrompt === 'object' && Object.keys(lettaUpstreamUserPrompt).length)
-    ? lettaUpstreamUserPrompt
-    : ((runtimeUpstreamUserPrompt && typeof runtimeUpstreamUserPrompt === 'object') ? runtimeUpstreamUserPrompt : {});
-  const userPromptSessionId = normalizeOptionalText(rawUserPrompt.sessionId, 200) || currentSessionDurable.sessionId || null;
-  const userPromptDurable = readDurableUpstreamSession(userPromptSessionId);
-  const userPromptBlockedReason = normalizeOptionalText(rawUserPrompt.blockedReason, 1200);
-  const userPromptStatus = (userPromptDurable.lastProcessedIndex !== null ? 'sent' : null)
-    || normalizeOptionalText(rawUserPrompt.status, 64)
-    || (normalizeBoolean(rawUserPrompt.messageSent) === true ? 'sent' : null)
-    || (userPromptBlockedReason ? 'blocked' : null)
-    || (normalizeBoolean(rawUserPrompt.attempted) === true ? 'attempted' : null)
-    || 'not-run';
-  const userPromptTranscriptPath = normalizeWorkspacePath(rawUserPrompt.transcriptPath) || null;
-  const userPromptSyncStateFile = userPromptDurable.sessionStateFile || normalizeWorkspacePath(rawUserPrompt.syncStateFile) || null;
-  const userPromptLastProcessedIndexAfterRaw = userPromptDurable.lastProcessedIndex !== null
-    ? userPromptDurable.lastProcessedIndex
-    : Number(rawUserPrompt.lastProcessedIndexAfter);
-  const rawPreTool = (lettaUpstreamPreTool && typeof lettaUpstreamPreTool === 'object' && Object.keys(lettaUpstreamPreTool).length)
-    ? lettaUpstreamPreTool
-    : ((runtimeUpstreamPreTool && typeof runtimeUpstreamPreTool === 'object') ? runtimeUpstreamPreTool : {});
-  const preToolSessionId = normalizeOptionalText(rawPreTool.sessionId, 200) || currentSessionDurable.sessionId || null;
-  const preToolDurable = readDurableUpstreamSession(preToolSessionId);
-  const preToolBlockedReason = normalizeOptionalText(rawPreTool.blockedReason, 1200);
-  const preToolStatus = (preToolDurable.lastSeenMessageId ? 'seeded-baseline' : null)
-    || normalizeOptionalText(rawPreTool.status, 64)
-    || (normalizeBoolean(rawPreTool.injected) === true ? 'injected' : null)
-    || (preToolBlockedReason ? 'blocked' : null)
-    || (normalizeBoolean(rawPreTool.attempted) === true ? 'attempted' : null)
-    || 'not-run';
-  const preToolSyncStateFile = preToolDurable.sessionStateFile || normalizeWorkspacePath(rawPreTool.syncStateFile) || null;
-  const rawStop = (lettaUpstreamStop && typeof lettaUpstreamStop === 'object' && Object.keys(lettaUpstreamStop).length)
-    ? lettaUpstreamStop
-    : ((runtimeUpstreamStop && typeof runtimeUpstreamStop === 'object') ? runtimeUpstreamStop : {});
-  const stopSessionId = normalizeOptionalText(rawStop.sessionId, 200) || currentSessionDurable.sessionId || null;
-  const stopDurable = readDurableUpstreamSession(stopSessionId);
-  const stopBlockedReason = normalizeOptionalText(rawStop.blockedReason, 1200);
-  const stopStatus = normalizeOptionalText(rawStop.status, 64)
-    || (normalizeBoolean(rawStop.messageSent) === true ? 'sent' : null)
-    || (stopBlockedReason ? 'blocked' : null)
-    || (normalizeBoolean(rawStop.attempted) === true ? 'attempted' : null)
-    || 'not-run';
-  const stopTranscriptPath = normalizeWorkspacePath(rawStop.transcriptPath) || null;
-  const stopSyncStateFile = stopDurable.sessionStateFile || normalizeWorkspacePath(rawStop.syncStateFile) || null;
-  const stopLastProcessedIndexAfterRaw = stopDurable.lastProcessedIndex !== null
-    ? stopDurable.lastProcessedIndex
-    : Number(rawStop.lastProcessedIndexAfter);
-  let blocker = null;
-  if (!upstreamPaths.available) blocker = `missing upstream claude-subconscious root at ${upstreamPaths.root || '-'}`;
-  else if (!apiKeyConfigured) blocker = 'missing LETTA_API_KEY';
-  const explicitBootstrapStatus = normalizeOptionalText(lettaUpstream.bootstrapStatus, 64)
-    || normalizeOptionalText(upstreamMeta.bootstrapStatus, 64);
-  const durableUpstreamObserved = Boolean(
-    boundAgentId
-    || currentSessionId
-    || currentConversationId
-    || Object.keys(conversations).length > 0
-  );
-  const bootstrapStatus = durableUpstreamObserved
-    ? 'configured'
-    : (explicitBootstrapStatus || (agentId ? 'configured' : 'not-run'));
-  const bootstrapBlockedReason = bootstrapStatus === 'configured'
-    ? (blocker === 'missing LETTA_API_KEY' ? blocker : null)
-    : (
-      normalizeOptionalText(lettaUpstream.blocker, 240)
-      || normalizeOptionalText(upstreamMeta.blocker, 240)
-      || blocker
-    );
-  return {
-    classification: 'authoritative',
-    available: upstreamPaths.available,
-    root: upstreamPaths.root,
-    promptFile: upstreamPaths.promptFile,
-    scripts: upstreamPaths.scripts,
-    durableHome: upstreamPaths.durableHome,
-    durableStateDir: upstreamPaths.durableStateDir,
-    conversationsFile: upstreamPaths.conversationsFile,
-    configPath: upstreamPaths.configPath,
-    directReuse,
-    transitionalBoundary: [
-      'SessionStart lifecycle can now run through the explicit upstream Letta session/conversation entrypoint.',
-      'UserPromptSubmit can now send the real user prompt into the bound upstream Letta conversation and advance the durable sync state.',
-      'PreToolUse can now read real upstream assistant-message and memory-block deltas from the bound Letta conversation/agent and inject them before tool execution.',
-      'Stop transcript/send can now run through the explicit upstream Letta send_messages_to_letta.ts-style path.',
-      'Upstream Letta transcript send/checkpoint scripts are only partially live; SessionStart, UserPromptSubmit, PreToolUse, and Stop are cut over, but the full remaining hook flow is not.',
-      'Local episodic memory/conversation journals remain transitional until full upstream Letta flow is wired.',
-    ],
-    bootstrap: {
-      supported: upstreamPaths.available,
-      status: bootstrapStatus,
-      blockedReason: bootstrapBlockedReason,
-      apiKeyConfigured,
-      lettaBaseUrl,
-      agentId,
-      importedAt: normalizeOptionalText(config.importedAt, 128)
-        || normalizeOptionalText(lettaUpstream.importedAt, 128)
-        || normalizeOptionalText(upstreamMeta.importedAt, 128),
-      model: normalizeOptionalText(config.model, 256)
-        || normalizeOptionalText(lettaUpstream.model, 256)
-        || normalizeOptionalText(upstreamMeta.model, 256),
-      agentName: normalizeOptionalText(lettaUpstream.agentName, 256)
-        || normalizeOptionalText(upstreamMeta.agentName, 256),
-      blockCount: normalizeNonNegativeInt(lettaUpstream.blockCount ?? upstreamMeta.blockCount, 0),
-      conversationCount: Object.keys(conversations).length,
-      workdir: workdir || null,
-    },
-    session: {
-      supported: upstreamPaths.available && apiKeyConfigured && Boolean(agentId),
-      established: sessionEstablished,
-      status: sessionEstablished
-        ? 'started'
-        : (
-          normalizeOptionalText(lettaUpstreamSession.status, 64)
-          || normalizeOptionalText(runtimeUpstreamSession.status, 64)
-          || 'not-run'
-        ),
-      blockedReason: sessionEstablished
-        ? null
-        : (
-          normalizeOptionalText(lettaUpstreamSession.blocker, 240)
-          || normalizeOptionalText(runtimeUpstreamSession.blocker, 240)
-          || null
-        ),
-      sessionId: currentSessionId,
-      conversationId: currentConversationId,
-      conversationStatus: normalizeOptionalText(lettaUpstreamSession.conversationStatus, 64)
-        || normalizeOptionalText(runtimeUpstreamSession.conversationStatus, 64)
-        || (currentConversationId ? 'recorded' : null),
-      sessionStateFile: currentSessionStateFile,
-      sessionStartedAt: currentSessionDurable.sessionStartedAt
-        || normalizeOptionalText(lettaUpstreamSession.sessionStartedAt, 128)
-        || normalizeOptionalText(runtimeUpstreamSession.sessionStartedAt, 128)
-        || null,
-      messageSent: normalizeBoolean(lettaUpstreamSession.messageSent) === true
-        || normalizeBoolean(runtimeUpstreamSession.messageSent) === true,
-      cwd: normalizeWorkspacePath(lettaUpstreamSession.cwd || runtimeUpstreamSession.cwd) || workdir || null,
-      notify: {
-        attempted: notifyStatus !== 'not-attempted',
-        status: notifyStatus,
-        blockedReason: notifyStatus === 'blocked' ? notifyBlockedReason : null,
-        messageSent: normalizeBoolean(rawNotify.messageSent) === true
-          || normalizeBoolean(lettaUpstreamSession.messageSent) === true
-          || normalizeBoolean(runtimeUpstreamSession.messageSent) === true,
-        requiredDecision: notifyStatus === 'blocked'
-          ? deriveUpstreamNotifyDecision(
-            notifyBlockedReason,
-            agentId,
-            normalizeOptionalText(config.model, 256)
-              || normalizeOptionalText(lettaUpstream.model, 256)
-              || normalizeOptionalText(upstreamMeta.model, 256)
-          )
-          : null,
-      },
-    },
-    userPrompt: {
-      supported: upstreamPaths.available && apiKeyConfigured && Boolean(agentId),
-      attempted: normalizeBoolean(rawUserPrompt.attempted) === true || userPromptStatus === 'attempted' || userPromptStatus === 'sent' || userPromptStatus === 'blocked',
-      status: userPromptStatus,
-      blockedReason: userPromptStatus === 'blocked' ? userPromptBlockedReason : null,
-      messageSent: normalizeBoolean(rawUserPrompt.messageSent) === true || userPromptDurable.lastProcessedIndex !== null,
-      sessionId: userPromptSessionId,
-      conversationId: userPromptDurable.conversationId
-        || normalizeOptionalText(rawUserPrompt.conversationId, 256)
-        || null,
-      transcriptPath: userPromptTranscriptPath,
-      transcriptExists: userPromptTranscriptPath ? existsSync(userPromptTranscriptPath) : false,
-      syncStateFile: userPromptSyncStateFile,
-      lastProcessedIndexAfter: Number.isFinite(userPromptLastProcessedIndexAfterRaw) ? userPromptLastProcessedIndexAfterRaw : null,
-      scriptPath: normalizeWorkspacePath(rawUserPrompt.scriptPath || upstreamPaths.scripts?.syncMemory) || upstreamPaths.scripts?.syncMemory || null,
-    },
-    preTool: {
-      supported: upstreamPaths.available && apiKeyConfigured && Boolean(agentId),
-      attempted: normalizeBoolean(rawPreTool.attempted) === true || preToolStatus === 'attempted' || preToolStatus === 'injected' || preToolStatus === 'blocked' || preToolStatus === 'no-updates' || preToolStatus === 'seeded-baseline',
-      status: preToolStatus,
-      blockedReason: preToolStatus === 'blocked' ? preToolBlockedReason : null,
-      injected: normalizeBoolean(rawPreTool.injected) === true,
-      sessionId: preToolSessionId,
-      conversationId: preToolDurable.conversationId
-        || normalizeOptionalText(rawPreTool.conversationId, 256)
-        || null,
-      syncStateFile: preToolSyncStateFile,
-      lastSeenMessageIdAfter: preToolDurable.lastSeenMessageId
-        || normalizeOptionalText(rawPreTool.lastSeenMessageIdAfter, 256)
-        || null,
-      blockLabelCount: preToolDurable.hasLastBlockValues
-        ? preToolDurable.blockLabelCount
-        : normalizeNonNegativeInt(rawPreTool.blockLabelCount, 0),
-      scriptPath: normalizeWorkspacePath(rawPreTool.scriptPath || upstreamPaths.scripts?.pretoolSync) || upstreamPaths.scripts?.pretoolSync || null,
-    },
-    stop: {
-      supported: upstreamPaths.available && apiKeyConfigured && Boolean(agentId),
-      attempted: normalizeBoolean(rawStop.attempted) === true || stopStatus === 'attempted' || stopStatus === 'sent' || stopStatus === 'blocked',
-      status: stopStatus,
-      blockedReason: stopStatus === 'blocked' ? stopBlockedReason : null,
-      messageSent: normalizeBoolean(rawStop.messageSent) === true,
-      sessionId: stopSessionId,
-      conversationId: stopDurable.conversationId
-        || normalizeOptionalText(rawStop.conversationId, 256)
-        || null,
-      transcriptPath: stopTranscriptPath,
-      transcriptExists: stopTranscriptPath ? existsSync(stopTranscriptPath) : false,
-      syncStateFile: stopSyncStateFile,
-      lastProcessedIndexAfter: Number.isFinite(stopLastProcessedIndexAfterRaw) ? stopLastProcessedIndexAfterRaw : null,
-      scriptPath: normalizeWorkspacePath(rawStop.scriptPath || upstreamPaths.scripts?.stopSend) || upstreamPaths.scripts?.stopSend || null,
-    },
-  };
-}
-
-function buildSubconsciousAuthoritySummary({ enabled, upstream, lettaAgentId }) {
-  const bootstrap = (upstream && typeof upstream.bootstrap === 'object') ? upstream.bootstrap : {};
-  const session = (upstream && typeof upstream.session === 'object') ? upstream.session : {};
-  const userPrompt = (upstream && typeof upstream.userPrompt === 'object') ? upstream.userPrompt : {};
-  const preTool = (upstream && typeof upstream.preTool === 'object') ? upstream.preTool : {};
-  const stop = (upstream && typeof upstream.stop === 'object') ? upstream.stop : {};
-  const boundAgentId = normalizeOptionalText(bootstrap.agentId || lettaAgentId, 256);
-  const bindingConfigured = Boolean(boundAgentId);
-  const sessionEstablished = session.established === true;
-  const progress = [
-    { key: 'stop', label: 'Stop', status: normalizeOptionalText(stop.status, 64) || 'not-run' },
-    { key: 'preTool', label: 'PreToolUse', status: normalizeOptionalText(preTool.status, 64) || 'not-run' },
-    { key: 'userPrompt', label: 'UserPromptSubmit', status: normalizeOptionalText(userPrompt.status, 64) || 'not-run' },
-    { key: 'session', label: 'SessionStart', status: normalizeOptionalText(session.status, 64) || 'not-run' },
-  ];
-  const latestProgress = progress.find((row) => row.status && row.status !== 'not-run') || progress[progress.length - 1];
-  let status = 'off';
-  let reason = enabled === true ? null : 'subconscious disabled';
-  if (enabled === true) {
-    if (sessionEstablished) {
-      status = 'active';
-      reason = null;
-    } else if (bindingConfigured || normalizeOptionalText(bootstrap.status, 64) === 'configured') {
-      status = 'degraded';
-      reason = normalizeOptionalText(session.blockedReason, 1200)
-        || normalizeOptionalText(session.status, 64) === 'not-run'
-        || normalizeOptionalText(session.status, 64) === null
-          ? 'authoritative upstream session not established'
-          : normalizeOptionalText(bootstrap.blockedReason, 1200)
-            || 'authoritative upstream path is configured but not established';
-    } else {
-      status = 'unconfigured';
-      reason = normalizeOptionalText(bootstrap.blockedReason, 1200)
-        || 'authoritative upstream path is not configured';
-    }
-  }
-  return {
-    classification: 'authoritative',
-    path: 'upstream-letta',
-    status,
-    reason,
-    bindingConfigured,
-    agentId: boundAgentId || null,
-    sessionEstablished,
-    conversationEstablished: Boolean(session.conversationId),
-    latestProgress,
-  };
-}
-
-function buildSubconsciousFallbackSummary(guidanceText) {
-  const configured = typeof guidanceText === 'string' && guidanceText.trim().length > 0;
-  return {
-    classification: 'fallback',
-    status: configured ? 'configured' : 'none',
-    configured,
-    source: configured ? 'manual-state-file' : 'none',
-    note: 'Guidance is fallback configuration only; it is not the authoritative subconscious behavior path.',
-  };
-}
-
-function buildSubconsciousTransitionalSummary(runtime, memoryInfo, conversationInfo) {
-  const runtimeDesired = runtime?.desiredEnabled === true;
-  let runtimeStatus = 'off';
-  if (runtimeDesired && runtime?.invocationConfigured === true) runtimeStatus = 'ready';
-  else if (runtimeDesired) runtimeStatus = 'degraded';
-  return {
-    classification: 'transitional',
-    runtimeStatus,
-    runtimeDesired,
-    runtimeInvocationConfigured: runtime?.invocationConfigured === true,
-    runtimeDisabledReason: normalizeOptionalText(runtime?.disabledReason, 1200),
-    localMemoryConfigured: normalizeNonNegativeInt(memoryInfo?.entryCount, 0) > 0,
-    localConversationConfigured: normalizeNonNegativeInt(conversationInfo?.sessionCount, 0) > 0,
-    note: 'Local runtime, memory, and conversation journals are transitional compatibility/debug surfaces only.',
-  };
-}
-
-function extractTranscriptTextParts(content, out = []) {
-  if (typeof content === 'string') {
-    const text = normalizeOptionalText(content, 4000);
-    if (text) out.push(text);
-    return out;
-  }
-  if (Array.isArray(content)) {
-    for (const item of content) extractTranscriptTextParts(item, out);
-    return out;
-  }
-  if (!content || typeof content !== 'object') return out;
-  if (content.type === 'text') {
-    const text = normalizeOptionalText(content.text, 4000);
-    if (text) out.push(text);
-    return out;
-  }
-  if (Object.prototype.hasOwnProperty.call(content, 'content')) {
-    extractTranscriptTextParts(content.content, out);
-  }
-  if (typeof content.text === 'string') {
-    const text = normalizeOptionalText(content.text, 4000);
-    if (text) out.push(text);
-  }
-  return out;
-}
-
-function extractTranscriptMessageText(row) {
-  const text = extractTranscriptTextParts(row?.message?.content || row?.content || []).join('\n');
-  return normalizeOptionalText(text.replace(/\s+/g, ' ').trim(), 4000);
-}
-
-function inferTranscriptSessionId(transcriptPath) {
-  if (!transcriptPath) return null;
-  const base = path.basename(String(transcriptPath), path.extname(String(transcriptPath)));
-  return normalizeOptionalText(base, 200);
-}
-
-function parseClaudeConversationTranscript(sessionId, transcriptPath) {
-  const resolvedPath = normalizeWorkspacePath(transcriptPath);
-  const parsedSessionId = normalizeOptionalText(sessionId, 200) || inferTranscriptSessionId(resolvedPath);
-  const base = {
-    sessionId: parsedSessionId || null,
-    transcriptPath: resolvedPath || null,
-    transcriptExists: Boolean(resolvedPath && existsSync(resolvedPath)),
-    transcriptLineCount: 0,
-    eventCount: 0,
-    userTurnCount: 0,
-    assistantTurnCount: 0,
-    startedAt: null,
-    updatedAt: null,
-    latestUserText: '',
-    latestAssistantText: '',
-    recentTurns: [],
-  };
-  if (!resolvedPath || !existsSync(resolvedPath)) return base;
-  let text = '';
-  try {
-    text = readFileSync(resolvedPath, 'utf-8');
-  } catch {
-    return base;
-  }
-  const recentTurns = [];
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    base.transcriptLineCount += 1;
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    const rowSessionId = normalizeOptionalText(row?.sessionId, 200);
-    if (parsedSessionId && rowSessionId && rowSessionId !== parsedSessionId) continue;
-    if (!base.sessionId && rowSessionId) base.sessionId = rowSessionId;
-    base.eventCount += 1;
-    const at = normalizeOptionalText(row?.timestamp, 128);
-    if (at && !base.startedAt) base.startedAt = at;
-    if (at) base.updatedAt = at;
-    if (row?.type === 'user' && row?.message?.role === 'user') {
-      const preview = extractTranscriptMessageText(row);
-      if (preview) {
-        base.userTurnCount += 1;
-        base.latestUserText = preview.slice(0, 320);
-        recentTurns.push({ role: 'user', at: at || null, preview: preview.slice(0, 320) });
-      }
-      continue;
-    }
-    if (row?.type === 'assistant' && row?.message?.role === 'assistant') {
-      const preview = extractTranscriptMessageText(row);
-      if (preview) {
-        base.assistantTurnCount += 1;
-        base.latestAssistantText = preview.slice(0, 320);
-        recentTurns.push({ role: 'assistant', at: at || null, preview: preview.slice(0, 320) });
-      }
-    }
-  }
-  base.recentTurns = recentTurns.slice(-8);
-  return base;
-}
-
-function syncSubconsciousConversationState(state, payload = {}, extra = {}) {
-  const conversationState = state?.conversationState;
-  const store = conversationState?.store;
-  if (!conversationState?.path || !store) return null;
-  const transcriptPath = normalizeWorkspacePath(payload?.transcriptPath || extra.transcriptPath);
-  const sessionId = normalizeOptionalText(payload?.sessionId || extra.sessionId, 200)
-    || inferTranscriptSessionId(transcriptPath)
-    || store.currentSessionId;
-  if (!sessionId && !transcriptPath) return null;
-  const parsed = parseClaudeConversationTranscript(sessionId, transcriptPath);
-  const key = parsed.sessionId || sessionId || transcriptPath;
-  const nowIso = new Date().toISOString();
-  const sessions = Array.isArray(store.sessions) ? [...store.sessions] : [];
-  const existingIndex = sessions.findIndex((row) => (row.sessionId && row.sessionId === key) || (row.transcriptPath && row.transcriptPath === transcriptPath));
-  const existing = existingIndex >= 0 ? sessions[existingIndex] : null;
-  const nextGuidancePreview = normalizeOptionalText(extra.guidancePreview, 320);
-  const nextGuidanceAt = nextGuidancePreview
-    ? (normalizeOptionalText(extra.guidanceAt, 128) || normalizeOptionalText(extra.at, 128) || nowIso)
-    : null;
-  const nextGuidanceSource = nextGuidancePreview
-    ? (normalizeOptionalText(extra.guidanceSource, 64) || existing?.latestGuidanceSource || null)
-    : null;
-  const nextSession = {
-    sessionId: parsed.sessionId || sessionId || existing?.sessionId || null,
-    transcriptPath: parsed.transcriptPath || transcriptPath || existing?.transcriptPath || null,
-    transcriptExists: parsed.transcriptExists === true,
-    transcriptLineCount: parsed.transcriptLineCount || existing?.transcriptLineCount || 0,
-    eventCount: parsed.eventCount || existing?.eventCount || 0,
-    userTurnCount: parsed.userTurnCount || existing?.userTurnCount || 0,
-    assistantTurnCount: parsed.assistantTurnCount || existing?.assistantTurnCount || 0,
-    startedAt: parsed.startedAt || existing?.startedAt || normalizeOptionalText(extra.at, 128) || nowIso,
-    updatedAt: parsed.updatedAt || normalizeOptionalText(extra.at, 128) || existing?.updatedAt || nowIso,
-    lastEventAt: normalizeOptionalText(extra.at, 128) || parsed.updatedAt || existing?.lastEventAt || nowIso,
-    lastHook: normalizeOptionalText(extra.hook, 120) || existing?.lastHook || null,
-    lastToolName: normalizeOptionalText(extra.toolName, 120) || existing?.lastToolName || null,
-    lastRuntimeAt: extra.runtimeInvoked === true
-      ? (normalizeOptionalText(extra.at, 128) || nowIso)
-      : (existing?.lastRuntimeAt || null),
-    lastRuntimeProvider: extra.runtimeInvoked === true
-      ? (normalizeOptionalText(extra.runtimeProvider, 64) || existing?.lastRuntimeProvider || null)
-      : (existing?.lastRuntimeProvider || null),
-    lastRuntimeModel: extra.runtimeInvoked === true
-      ? (normalizeOptionalText(extra.runtimeModel, 128) || existing?.lastRuntimeModel || null)
-      : (existing?.lastRuntimeModel || null),
-    latestUserText: parsed.latestUserText || existing?.latestUserText || '',
-    latestAssistantText: parsed.latestAssistantText || existing?.latestAssistantText || '',
-    latestGuidancePreview: nextGuidancePreview || existing?.latestGuidancePreview || '',
-    latestGuidanceAt: nextGuidanceAt || existing?.latestGuidanceAt || null,
-    latestGuidanceSource: nextGuidanceSource || existing?.latestGuidanceSource || null,
-    recentTurns: parsed.recentTurns.length ? parsed.recentTurns : (existing?.recentTurns || []),
-  };
-  if (existingIndex >= 0) sessions.splice(existingIndex, 1);
-  sessions.push(nextSession);
-  sessions.sort((a, b) => String(a.lastEventAt || a.updatedAt || '').localeCompare(String(b.lastEventAt || b.updatedAt || '')));
-  store.sessions = sessions.slice(-normalizePositiveInt(store.sessionLimit, 24));
-  store.currentSessionId = nextSession.sessionId || store.currentSessionId || null;
-  store.currentTranscriptPath = nextSession.transcriptPath || store.currentTranscriptPath || null;
-  store.currentConversationUpdatedAt = nextSession.updatedAt || store.currentConversationUpdatedAt || null;
-  store.lastSyncedAt = nowIso;
-  writeSubconsciousConversationStore(conversationState);
-  return nextSession;
-}
-
-function applyConversationSnapshotToContract(state, sessionSnapshot = null) {
-  const contract = state?.contract;
-  const conversationState = state?.conversationState;
-  const store = conversationState?.store;
-  if (!contract?.conversation || !store) return sessionSnapshot || null;
-  const sessions = Array.isArray(store.sessions) ? store.sessions : [];
-  const current = sessionSnapshot
-    || sessions.find((row) => row.sessionId && row.sessionId === store.currentSessionId)
-    || sessions.find((row) => row.transcriptPath && row.transcriptPath === store.currentTranscriptPath)
-    || sessions[sessions.length - 1]
-    || null;
-  contract.conversation.kind = store.kind || 'claude-jsonl-session-journal';
-  contract.conversation.path = conversationState?.path || null;
-  contract.conversation.sessionCount = sessions.length;
-  contract.conversation.sessionLimit = normalizePositiveInt(store.sessionLimit, 24);
-  contract.conversation.currentSessionId = store.currentSessionId || current?.sessionId || null;
-  contract.conversation.currentTranscriptPath = store.currentTranscriptPath || current?.transcriptPath || null;
-  contract.conversation.lastSyncedAt = store.lastSyncedAt || null;
-  contract.conversation.updatedAt = store.updatedAt || null;
-  contract.conversation.current = current
-    ? {
-        sessionId: current.sessionId || null,
-        transcriptPath: current.transcriptPath || null,
-        transcriptExists: current.transcriptExists === true,
-        transcriptLineCount: current.transcriptLineCount || 0,
-        eventCount: current.eventCount || 0,
-        userTurnCount: current.userTurnCount || 0,
-        assistantTurnCount: current.assistantTurnCount || 0,
-        startedAt: current.startedAt || null,
-        updatedAt: current.updatedAt || null,
-        lastEventAt: current.lastEventAt || null,
-        lastHook: current.lastHook || null,
-        lastToolName: current.lastToolName || null,
-        lastRuntimeAt: current.lastRuntimeAt || null,
-        lastRuntimeProvider: current.lastRuntimeProvider || null,
-        lastRuntimeModel: current.lastRuntimeModel || null,
-        latestUserText: current.latestUserText || '',
-        latestAssistantText: current.latestAssistantText || '',
-        recentTurns: Array.isArray(current.recentTurns) ? current.recentTurns : [],
-      }
-    : null;
-  return current;
-}
-
-function tokenizeSubconsciousMemoryText(...parts) {
-  const seen = new Set();
-  for (const part of parts) {
-    const text = String(part || '').toLowerCase();
-    for (const token of text.match(/[a-z0-9][a-z0-9_-]{1,31}/g) || []) {
-      if (token.length < 3) continue;
-      seen.add(token);
-    }
-  }
-  return [...seen];
-}
-
-function retrieveSubconsciousMemories(memoryState, payload) {
-  const store = memoryState?.store;
-  const episodes = Array.isArray(store?.episodes) ? store.episodes : [];
-  const queryText = [
-    normalizeOptionalText(payload?.promptPreview, 320),
-    normalizeOptionalText(payload?.summary, 600),
-    normalizeOptionalText(payload?.toolName, 120),
-    normalizeOptionalText(payload?.hook, 120),
-  ].filter(Boolean).join(' | ');
-  const queryTokens = tokenizeSubconsciousMemoryText(queryText);
-  if (!queryTokens.length || !episodes.length) {
-    return { queryText, queryTokens, matches: [] };
-  }
-  const scored = episodes.map((episode, index) => {
-    const episodeKeywords = Array.isArray(episode.keywords) ? episode.keywords : [];
-    const overlap = episodeKeywords.filter((token) => queryTokens.includes(token));
-    if (!overlap.length) return null;
-    const recency = (index + 1) / episodes.length;
-    return {
-      episode,
-      overlap,
-      score: overlap.length * 10 + recency,
-    };
-  }).filter(Boolean);
-  scored.sort((a, b) => b.score - a.score || String(b.episode.at || '').localeCompare(String(a.episode.at || '')));
-  const limit = normalizePositiveInt(store?.retrievalLimit, 4);
-  return {
-    queryText,
-    queryTokens,
-    matches: scored.slice(0, limit).map((row) => ({
-      id: row.episode.id,
-      at: row.episode.at,
-      hook: row.episode.hook || null,
-      summary: row.episode.summary || '',
-      guidancePreview: row.episode.guidance || '',
-      overlapKeywords: row.overlap.slice(0, 8),
-      score: Number(row.score.toFixed(2)),
-    })),
-  };
-}
-
-function appendSubconsciousMemoryEpisode(memoryState, promptPayload, parsed) {
-  const store = memoryState?.store;
-  if (!memoryState?.path || !store) return null;
-  const nowIso = new Date().toISOString();
-  const guidance = normalizeOptionalText(parsed?.guidance, 4000) || '';
-  const summary = normalizeOptionalText(parsed?.summary, 600) || 'runtime guidance';
-  const episode = {
-    id: `mem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
-    at: nowIso,
-    hook: normalizeOptionalText(promptPayload?.hook, 120),
-    promptPreview: normalizeOptionalText(promptPayload?.promptPreview, 320) || '',
-    toolName: normalizeOptionalText(promptPayload?.toolName, 120),
-    summary,
-    guidance: guidance ? guidance.slice(0, 600) : '',
-    keywords: tokenizeSubconsciousMemoryText(
-      promptPayload?.hook,
-      promptPayload?.toolName,
-      promptPayload?.promptPreview,
-      promptPayload?.summary,
-      summary,
-      guidance
-    ).slice(0, 32),
-  };
-  const entryLimit = normalizePositiveInt(store.entryLimit, 80);
-  const nextEpisodes = Array.isArray(store.episodes) ? [...store.episodes, episode] : [episode];
-  store.episodes = nextEpisodes.slice(-entryLimit);
-  store.lastStoredAt = nowIso;
-  store.lastStoredEpisodeId = episode.id;
-  writeSubconsciousMemoryStore(memoryState);
-  return episode;
-}
-
-function resolveSubconsciousState(agentName) {
-  const agent = agents[agentName];
-  if (!isAgentRecord(agent)) return null;
-  const stateDir = normalizeWorkspacePath(agent.stateDir);
-  const workdir = normalizeWorkspacePath(agent.workdir);
-  const lettaPath = stateDir ? path.join(stateDir, 'letta.json') : null;
-  const runtimeMetaPath = stateDir ? path.join(stateDir, 'subconscious', 'runtime.json') : null;
-  const letta = safeReadJsonFile(lettaPath, {});
-  const runtimeMeta = safeReadJsonFile(runtimeMetaPath, {});
-  const settingsPath = normalizeWorkspacePath(runtimeMeta?.settingsPath) || (workdir ? path.join(workdir, '.claude', 'settings.json') : null);
-  const pluginRoot = normalizeWorkspacePath(runtimeMeta?.pluginRoot) || (stateDir ? path.join(stateDir, 'subconscious', 'claude-agentchat') : null);
-  const installedHooks = detectInstalledSubconsciousHooks(settingsPath);
-  const runtimeCfg = (letta?.runtime && typeof letta.runtime === 'object') ? letta.runtime : {};
-  const stateProvider = normalizeProviderOrNull(runtimeCfg.provider);
-  const envProvider = normalizeProviderOrNull(process.env.SUBCONSCIOUS_LLM_PROVIDER);
-  const provider = stateProvider || envProvider || 'deepseek';
-  const providerSource = stateProvider ? 'state' : (envProvider ? 'subconscious-env' : 'default');
-  const stateModel = normalizeOptionalText(runtimeCfg.model, 256);
-  const envModel = normalizeOptionalText(process.env.SUBCONSCIOUS_LLM_MODEL, 256);
-  const model = stateModel || envModel || defaultCompatibleModel(provider);
-  const modelSource = stateModel ? 'state' : (envModel ? 'subconscious-env' : 'default');
-  const stateEndpoint = normalizeCompatibleEndpointOrNull(runtimeCfg.endpoint);
-  const envEndpoint = normalizeCompatibleEndpointOrNull(process.env.SUBCONSCIOUS_LLM_ENDPOINT);
-  const endpoint = stateEndpoint || envEndpoint || defaultCompatibleEndpoint(provider);
-  const endpointSource = stateEndpoint ? 'state' : (envEndpoint ? 'subconscious-env' : 'default');
-  const stateKeyEnv = normalizeOptionalText(runtimeCfg.keyEnv, 128);
-  const envKeyEnv = normalizeOptionalText(process.env.SUBCONSCIOUS_LLM_KEY_ENV, 128);
-  const keyEnv = stateKeyEnv || envKeyEnv || 'SUBCONSCIOUS_LLM_KEY';
-  const keyEnvSource = stateKeyEnv ? 'state' : (envKeyEnv ? 'subconscious-env' : 'default');
-  const apiKey = normalizeOptionalText(process.env[keyEnv], 4096);
-  const timeoutMs = normalizePositiveInt(runtimeCfg.timeoutMs, 8000);
-  const maxTokens = normalizePositiveInt(runtimeCfg.maxTokens, 220);
-  const temperatureRaw = Number.parseFloat(String(runtimeCfg.temperature ?? process.env.SUBCONSCIOUS_LLM_TEMPERATURE ?? '0.2').trim());
-  const temperature = Number.isFinite(temperatureRaw) ? temperatureRaw : 0.2;
-  const desiredEnabled = normalizeBoolean(runtimeCfg.enabled);
-  const runtimeDesired = desiredEnabled !== false;
-  const invokeUrl = normalizeOptionalText(runtimeMeta?.invokeUrl, 2048)
-    || `${process.env.AGENT_CHAT_API || `http://127.0.0.1:${PORT}`}/api/subconscious/runtime/invoke`;
-  const eventUrl = normalizeOptionalText(runtimeMeta?.eventUrl, 2048)
-    || `${process.env.AGENT_CHAT_API || `http://127.0.0.1:${PORT}`}/api/subconscious/events`;
-  let disabledReason = null;
-  if (!agent.stateDir) disabledReason = 'missing agent stateDir';
-  else if (!runtimeDesired) disabledReason = 'runtime disabled in subconscious contract';
-  else if (!apiKey) disabledReason = `missing API key env ${keyEnv}`;
-
-  const invocationConfigured = disabledReason === null;
-  const generatedGuidance = (letta?.lastRuntimeGuidance && typeof letta.lastRuntimeGuidance === 'object') ? letta.lastRuntimeGuidance : null;
-  const lastInvocation = (letta?.lastInvocation && typeof letta.lastInvocation === 'object') ? letta.lastInvocation : null;
-  const guidanceText = normalizeOptionalText(letta?.guidance, 6000) || '';
-  const memoryState = resolveSubconsciousMemoryState(agentName, stateDir, runtimeMeta);
-  const conversationState = resolveSubconsciousConversationState(agentName, stateDir, runtimeMeta);
-  const memoryStore = memoryState.store || defaultSubconsciousMemoryStore(agentName);
-  const conversationStore = conversationState.store || defaultSubconsciousConversationStore(agentName);
-  const upstream = buildSubconsciousUpstreamContract(stateDir, workdir, runtimeMeta, letta, conversationState);
-  const currentConversation = Array.isArray(conversationStore.sessions)
-    ? conversationStore.sessions.find((row) => row.sessionId && row.sessionId === conversationStore.currentSessionId)
-      || conversationStore.sessions[conversationStore.sessions.length - 1]
-      || null
-    : null;
-  const memoryInfo = {
-    classification: 'transitional',
-    kind: normalizeOptionalText(memoryStore.kind, 128) || 'local-episodic-journal',
-    path: memoryState.path,
-    retrievalStrategy: normalizeOptionalText(memoryStore.retrievalStrategy, 128) || 'keyword-overlap-recency',
-    entryCount: Array.isArray(memoryStore.episodes) ? memoryStore.episodes.length : 0,
-    entryLimit: normalizePositiveInt(memoryStore.entryLimit, 80),
-    retrievalLimit: normalizePositiveInt(memoryStore.retrievalLimit, 4),
-    lastStoredAt: normalizeOptionalText(memoryStore.lastStoredAt, 128),
-    lastStoredEpisodeId: normalizeOptionalText(memoryStore.lastStoredEpisodeId, 128),
-    lastRetrievedAt: normalizeOptionalText(memoryStore.lastRetrievedAt, 128),
-    lastRetrievedQuery: normalizeOptionalText(memoryStore.lastRetrievedQuery, 600),
-    lastRetrievedIds: Array.isArray(memoryStore.lastRetrievedIds) ? memoryStore.lastRetrievedIds.slice(0, 12) : [],
-  };
-  const conversationContract = {
-    classification: 'transitional',
-    kind: conversationStore.kind || 'claude-jsonl-session-journal',
-    path: conversationState.path,
-    sessionCount: Array.isArray(conversationStore.sessions) ? conversationStore.sessions.length : 0,
-    sessionLimit: normalizePositiveInt(conversationStore.sessionLimit, 24),
-    currentSessionId: conversationStore.currentSessionId || null,
-    currentTranscriptPath: conversationStore.currentTranscriptPath || null,
-    lastSyncedAt: conversationStore.lastSyncedAt || null,
-    updatedAt: conversationStore.updatedAt || null,
-    current: currentConversation
-      ? {
-          sessionId: currentConversation.sessionId || null,
-          transcriptPath: currentConversation.transcriptPath || null,
-          transcriptExists: currentConversation.transcriptExists === true,
-          transcriptLineCount: currentConversation.transcriptLineCount || 0,
-          eventCount: currentConversation.eventCount || 0,
-          userTurnCount: currentConversation.userTurnCount || 0,
-          assistantTurnCount: currentConversation.assistantTurnCount || 0,
-          startedAt: currentConversation.startedAt || null,
-          updatedAt: currentConversation.updatedAt || null,
-          lastEventAt: currentConversation.lastEventAt || null,
-          lastHook: currentConversation.lastHook || null,
-          lastToolName: currentConversation.lastToolName || null,
-          lastRuntimeAt: currentConversation.lastRuntimeAt || null,
-          lastRuntimeProvider: currentConversation.lastRuntimeProvider || null,
-          lastRuntimeModel: currentConversation.lastRuntimeModel || null,
-          latestUserText: currentConversation.latestUserText || '',
-          latestAssistantText: currentConversation.latestAssistantText || '',
-          recentTurns: Array.isArray(currentConversation.recentTurns) ? currentConversation.recentTurns : [],
-        }
-      : null,
-  };
-  const runtimeContract = {
-    classification: 'transitional',
-    desiredEnabled: runtimeDesired,
-    invocationConfigured,
-    disabledReason,
-    provider,
-    model,
-    endpoint,
-    keyEnv,
-    configFamily: 'SUBCONSCIOUS_LLM_*',
-    configSources: {
-      provider: providerSource,
-      model: modelSource,
-      endpoint: endpointSource,
-      keyEnv: keyEnvSource,
-    },
-    keyAvailable: Boolean(apiKey),
-    timeoutMs,
-    maxTokens,
-    temperature,
-    allowedHooks: Array.isArray(runtimeCfg.allowedHooks) && runtimeCfg.allowedHooks.length
-      ? runtimeCfg.allowedHooks
-      : [...SUBCONSCIOUS_RUNTIME_HOOKS],
-    hookRuntimeInstalled: Boolean(pluginRoot && existsSync(path.join(pluginRoot, 'scripts', 'hook-entry.mjs'))),
-    hookBindingsInstalled: installedHooks.length === 4,
-    installedHooks,
-    settingsPath: settingsPath || null,
-    pluginRoot: pluginRoot || null,
-    eventSinkConfigured: Boolean(eventUrl),
-    eventUrl: eventUrl || null,
-    invokeUrl,
-    runtimeMetaPath: runtimeMetaPath || null,
-    updatedAt: normalizeOptionalText(runtimeMeta?.updatedAt, 128),
-  };
-  const providerContract = {
-    provider: normalizeOptionalText(letta?.provider, 128) || 'letta',
-    mode: normalizeOptionalText(letta?.mode, 128) || 'claude-subconscious',
-    lettaAgentId: normalizeOptionalText(letta?.agentId || letta?.lettaAgentId, 256),
-    resolutionSource: normalizeOptionalText(letta?.resolutionSource, 64),
-    lettaStateFile: lettaPath || null,
-    backendRuntimeConfigured: invocationConfigured,
-    modelConfigConfigured: Boolean(model && endpoint),
-    memoryStoreConfigured: Boolean(memoryInfo.path && memoryInfo.kind === 'local-episodic-journal'),
-    invocationConfigured,
-    upstreamBootstrapConfigured: upstream.bootstrap.status === 'configured',
-    upstreamSessionConfigured: upstream.session?.established === true,
-  };
-  const authority = buildSubconsciousAuthoritySummary({
-    enabled: agent.subconsciousEnabled === true,
-    upstream,
-    lettaAgentId: providerContract.lettaAgentId,
-  });
-  const fallback = buildSubconsciousFallbackSummary(guidanceText);
-  const transitional = buildSubconsciousTransitionalSummary(runtimeContract, memoryInfo, conversationContract);
-  const missingBackendPieces = [];
-  if (!invocationConfigured) {
-    missingBackendPieces.push(disabledReason
-      ? `Runtime invocation unavailable: ${disabledReason}.`
-      : 'Runtime invocation is not configured.');
-  }
-  if (!upstream.bootstrap.apiKeyConfigured) {
-    missingBackendPieces.push('Direct upstream Letta bootstrap is wired but blocked by missing LETTA_API_KEY in the running process.');
-  }
-  if (upstream.preTool?.status && upstream.preTool.status !== 'not-run') {
-    missingBackendPieces.push(
-      'SessionStart lifecycle, UserPromptSubmit prompt send, PreToolUse read-and-inject, and Stop transcript/send are cut over to upstream Letta; local runtime guidance and local journals remain transitional.'
-    );
-  } else if (upstream.userPrompt?.status && upstream.userPrompt.status !== 'not-run') {
-    missingBackendPieces.push(
-      'SessionStart lifecycle, UserPromptSubmit prompt send, and Stop transcript/send are cut over to upstream Letta; PreToolUse still has not recorded an upstream-backed result yet.'
-    );
-  } else if (upstream.session?.established === true) {
-    missingBackendPieces.push(
-      'SessionStart lifecycle and the Stop transcript/send path are cut over to upstream Letta, and an explicit UserPromptSubmit upstream send path is wired, but no prompt-send state has been recorded yet; PreToolUse has not been exercised through the upstream-backed path yet.'
-    );
-  } else {
-    missingBackendPieces.push(
-      'Explicit upstream SessionStart, UserPromptSubmit, PreToolUse, and Stop routes are wired, but the broader hook flow still carries local transitional runtime and journal paths.'
-    );
-  }
-  missingBackendPieces.push(
-    'Full Letta-style semantic or relational memory is not implemented; current memory is a local episodic journal with keyword-overlap retrieval only.'
-  );
-  missingBackendPieces.push(
-    'Conversation bookkeeping is transcript-backed session state, not full multi-session semantic orchestration or relational memory.'
-  );
-  if (upstream.session?.notify?.status === 'blocked') {
-    missingBackendPieces.push(
-      `Upstream SessionStart notify/send is separately blocked by Letta: ${upstream.session.notify.blockedReason || 'unknown constraint'}.`
-    );
-  }
-  if (upstream.stop?.status === 'blocked') {
-    missingBackendPieces.push(
-      `Upstream Stop transcript/send is separately blocked by Letta: ${upstream.stop.blockedReason || 'unknown constraint'}.`
-    );
-  }
-  if (upstream.userPrompt?.status === 'blocked') {
-    missingBackendPieces.push(
-      `Upstream UserPromptSubmit send is separately blocked by Letta: ${upstream.userPrompt.blockedReason || 'unknown constraint'}.`
-    );
-  }
-  if (upstream.preTool?.status === 'blocked') {
-    missingBackendPieces.push(
-      `Upstream PreToolUse read/inject is separately blocked: ${upstream.preTool.blockedReason || 'unknown constraint'}.`
-    );
-  }
-
-  return {
-    agentName,
-    agent,
-    stateDir,
-    lettaPath,
-    runtimeMetaPath,
-    letta,
-    runtimeMeta,
-    settingsPath,
-    pluginRoot,
-    installedHooks,
-    memoryState,
-    conversationState,
-    contract: {
-      ok: true,
-      agent: agentName,
-      stage: upstream.preTool?.status && upstream.preTool.status !== 'not-run'
-        ? 'upstream-pretool-lifecycle'
-        : (upstream.userPrompt?.status && upstream.userPrompt.status !== 'not-run'
-        ? 'upstream-user-prompt-lifecycle'
-        : (upstream.session?.established === true
-          ? 'upstream-session-lifecycle'
-          : (invocationConfigured ? 'conversation-aware-runtime' : 'scaffold'))),
-      writable: Boolean(stateDir),
-      enabled: agent.subconsciousEnabled === true,
-      authority,
-      fallback,
-      guidance: {
-        classification: 'fallback',
-        configured: guidanceText.length > 0,
-        source: guidanceText ? 'manual-state-file' : 'none',
-        role: 'fallback',
-        text: guidanceText,
-        preview: guidanceText.length > 240 ? `${guidanceText.slice(0, 240)}...` : guidanceText,
-        updatedAt: normalizeOptionalText(letta?.updatedAt, 128),
-      },
-      runtime: runtimeContract,
-      transitional,
-      provider: providerContract,
-      upstream,
-      memory: memoryInfo,
-      conversation: conversationContract,
-      lastInvocation: lastInvocation || null,
-      lastRuntimeGuidance: generatedGuidance
-        ? {
-            ...generatedGuidance,
-            preview: normalizeOptionalText(generatedGuidance.preview, 600)
-              || (normalizeOptionalText(generatedGuidance.text, 600) || null),
-            text: normalizeOptionalText(generatedGuidance.text, 4000) || '',
-          }
-        : null,
-      missingBackendPieces,
-    },
-    runtimeConfig: {
-      provider,
-      model,
-      endpoint,
-      apiKey,
-      keyEnv,
-      timeoutMs,
-      maxTokens,
-      temperature,
-      allowedHooks: Array.isArray(runtimeCfg.allowedHooks) && runtimeCfg.allowedHooks.length
-        ? runtimeCfg.allowedHooks
-        : [...SUBCONSCIOUS_RUNTIME_HOOKS],
-      invocationConfigured,
-      disabledReason,
-    },
-  };
-  out.contract.manualGuidance = { ...out.contract.guidance };
-  return out;
-}
-
-function buildSubconsciousInvokePrompt(agentName, payload, state, recentEvents, retrievedMemories = null) {
-  const recent = (Array.isArray(recentEvents) ? recentEvents.slice(-6) : []).map((ev) => ({
-    ts: ev?.ts || null,
-    hook: ev?.hook || ev?.hookEventName || null,
-    summary: ev?.summary || null,
-    guidanceSource: ev?.guidanceSource || null,
-    runtimeInvoked: ev?.runtimeInvoked === true,
-  }));
-  const memories = Array.isArray(retrievedMemories?.matches)
-    ? retrievedMemories.matches.map((row) => ({
-      id: row.id,
-      at: row.at,
-      hook: row.hook,
-      summary: row.summary,
-      guidancePreview: row.guidancePreview,
-      overlapKeywords: row.overlapKeywords,
-    }))
-    : [];
-  const conversation = state?.contract?.conversation?.current && typeof state.contract.conversation.current === 'object'
-    ? state.contract.conversation.current
-    : null;
-  return [
-    'You are the agentchat subconscious runtime for one agent.',
-    'Generate a short, concrete internal guidance snippet for the next Claude hook step.',
-    'Do not claim long-term memory or external facts you do not have.',
-    'Base your output only on the supplied hook payload, recent subconscious events, retrieved local episodic memories, and optional human manual guidance.',
-    'Return JSON only: {"guidance":"...", "summary":"..."}',
-    'If no useful guidance should be injected, return {"guidance":"","summary":"no guidance"}',
-    '',
-    `Agent: ${agentName}`,
-    `Hook: ${payload.hook || payload.hookEventName || 'Unknown'}`,
-    `Prompt preview: ${payload.promptPreview || '-'}`,
-    `Tool: ${payload.toolName || '-'}`,
-    `Guidance: ${(state.contract.guidance?.text || state.contract.manualGuidance?.text || '-')}`,
-    `Conversation session: ${conversation?.sessionId || payload?.sessionId || '-'}`,
-    `Conversation transcript: ${conversation?.transcriptPath || payload?.transcriptPath || '-'}`,
-    `Conversation turn counts: user=${conversation?.userTurnCount ?? 0} assistant=${conversation?.assistantTurnCount ?? 0}`,
-    `Recent conversation turns: ${JSON.stringify(Array.isArray(conversation?.recentTurns) ? conversation.recentTurns : [])}`,
-    `Recent events: ${JSON.stringify(recent)}`,
-    `Retrieved local episodic memories: ${JSON.stringify(memories)}`,
-  ].join('\n');
-}
-
-function parseSubconsciousInvokeResponse(raw) {
-  const cleaned = normalizeJsonText(raw);
-  const parsed = JSON.parse(cleaned);
-  return {
-    guidance: normalizeOptionalText(parsed?.guidance, 4000) || '',
-    summary: normalizeOptionalText(parsed?.summary, 600) || 'runtime guidance',
-  };
-}
-
-async function callSubconsciousRuntimeLlm(state, prompt) {
-  const body = {
-    model: state.runtimeConfig.model,
-    temperature: state.runtimeConfig.temperature,
-    max_tokens: state.runtimeConfig.maxTokens,
-    messages: [
-      { role: 'system', content: 'You are a strict JSON generator. Output only valid JSON.' },
-      { role: 'user', content: prompt },
-    ],
-  };
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), state.runtimeConfig.timeoutMs);
-  try {
-    const resp = await fetch(state.runtimeConfig.endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${state.runtimeConfig.apiKey}`,
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    if (!resp.ok) {
-      const errText = await resp.text().catch(() => '');
-      throw new Error(`llm http ${resp.status}: ${errText.slice(0, 220)}`);
-    }
-    const json = await resp.json();
-    const content = json?.choices?.[0]?.message?.content;
-    if (!content) throw new Error('llm response missing choices[0].message.content');
-    return { content, usage: json?.usage || null };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -2411,6 +739,19 @@ function inferRecordKind(record) {
   return (hasRegisteredAt || hasTmux || hasServer || hasRole || hasIdentity) ? 'agent' : 'human';
 }
 
+function usesHostTransport(agent) {
+  return agent?.transport === HOST_TRANSPORT;
+}
+
+// undefined = invalid; null = default tmux transport.
+function normalizeAgentTransport(value) {
+  if (value === null || value === undefined) return null;
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!text || text === 'tmux') return null;
+  if (text === HOST_TRANSPORT) return HOST_TRANSPORT;
+  return undefined;
+}
+
 function isAgentRecord(record) {
   return Boolean(record) && inferRecordKind(record) === 'agent';
 }
@@ -2436,27 +777,7 @@ function authorizeAgentCredential(req, agentName) {
   });
 }
 
-function authorizeSubconsciousEventIngest(req) {
-  return authorizeSubconsciousEventIngestAdapter(req, {
-    env: process.env,
-    isLocalRequest,
-  });
-}
-
-function canAccessPrivilegedSubconsciousDetail(req) {
-  return canAccessPrivilegedSubconsciousDetailAdapter(req, {
-    env: process.env,
-    isLocalRequest,
-  });
-}
-
 const requireBearer = createRequireBearer({ env: process.env });
-
-function redactPathLikeText(value, maxLen = 1200) {
-  const text = normalizeOptionalText(value, maxLen);
-  if (!text) return null;
-  return text.replace(/(^|[\s(])((?:\/[^/\s)]+)+\/?[^)\s]*)/g, '$1[path removed]');
-}
 
 function cloneJsonValue(value) {
   if (value === null || value === undefined) return value ?? null;
@@ -2628,195 +949,6 @@ function readDeliveryEvents({ messageId = null, agent = null, limit = 100 } = {}
   return matches.reverse();
 }
 
-function buildPersistedUpstreamRecord(kind, record) {
-  const safe = cloneJsonValue(record);
-  if (!safe || typeof safe !== 'object') return {};
-
-  delete safe.checkedAt;
-
-  if (kind === 'session') {
-    delete safe.messageSentAt;
-    if (safe.notify && typeof safe.notify === 'object') {
-      delete safe.notify.attemptedAt;
-      delete safe.notify.messageSentAt;
-    }
-    return safe;
-  }
-
-  if (kind === 'userPrompt') {
-    delete safe.attemptedAt;
-    delete safe.messageSentAt;
-    delete safe.transcriptLineCount;
-    delete safe.lastProcessedIndexBefore;
-    return safe;
-  }
-
-  if (kind === 'preTool') {
-    delete safe.attemptedAt;
-    delete safe.injectedAt;
-    delete safe.newMessageCount;
-    delete safe.changedBlockCount;
-    delete safe.lastSeenMessageIdBefore;
-    delete safe.toolName;
-    return safe;
-  }
-
-  if (kind === 'stop') {
-    delete safe.attemptedAt;
-    delete safe.messageSentAt;
-    delete safe.transcriptMessageCount;
-    delete safe.newMessageCount;
-    delete safe.lastProcessedIndexBefore;
-    return safe;
-  }
-
-  return safe;
-}
-
-function buildPersistedUpstreamState(upstream) {
-  const safe = cloneJsonValue(upstream);
-  if (!safe || typeof safe !== 'object') return {};
-
-  delete safe.checkedAt;
-  if (safe.session && typeof safe.session === 'object') safe.session = buildPersistedUpstreamRecord('session', safe.session);
-  if (safe.userPrompt && typeof safe.userPrompt === 'object') safe.userPrompt = buildPersistedUpstreamRecord('userPrompt', safe.userPrompt);
-  if (safe.preTool && typeof safe.preTool === 'object') safe.preTool = buildPersistedUpstreamRecord('preTool', safe.preTool);
-  if (safe.stop && typeof safe.stop === 'object') safe.stop = buildPersistedUpstreamRecord('stop', safe.stop);
-  return safe;
-}
-
-function buildOperationalSubconsciousContract(contract) {
-  const safe = cloneJsonValue(contract);
-  if (!safe || typeof safe !== 'object') return safe;
-
-  if (safe.runtime && typeof safe.runtime === 'object') {
-    const runtimeSummary = {
-      classification: safe.runtime.classification || 'transitional',
-      desiredEnabled: safe.runtime.desiredEnabled === true,
-      invocationConfigured: safe.runtime.invocationConfigured === true,
-      disabledReason: safe.runtime.disabledReason || null,
-    };
-    delete safe.runtime.settingsPath;
-    delete safe.runtime.pluginRoot;
-    delete safe.runtime.eventUrl;
-    delete safe.runtime.invokeUrl;
-    delete safe.runtime.runtimeMetaPath;
-    safe.runtime = runtimeSummary;
-  }
-
-  if (safe.provider && typeof safe.provider === 'object') {
-    delete safe.provider.lettaStateFile;
-  }
-
-  if (safe.upstream && typeof safe.upstream === 'object') {
-    delete safe.upstream.root;
-    delete safe.upstream.promptFile;
-    delete safe.upstream.scripts;
-    delete safe.upstream.durableHome;
-    delete safe.upstream.durableStateDir;
-    delete safe.upstream.conversationsFile;
-    delete safe.upstream.configPath;
-
-    if (safe.upstream.bootstrap && typeof safe.upstream.bootstrap === 'object') {
-      delete safe.upstream.bootstrap.workdir;
-      delete safe.upstream.bootstrap.checkedAt;
-      if (safe.upstream.bootstrap.blockedReason) {
-        safe.upstream.bootstrap.blockedReason = redactPathLikeText(safe.upstream.bootstrap.blockedReason, 1200);
-      }
-    }
-    if (safe.upstream.session && typeof safe.upstream.session === 'object') {
-      delete safe.upstream.session.sessionStateFile;
-      delete safe.upstream.session.cwd;
-      delete safe.upstream.session.checkedAt;
-      delete safe.upstream.session.messageSentAt;
-      if (safe.upstream.session.blockedReason) {
-        safe.upstream.session.blockedReason = redactPathLikeText(safe.upstream.session.blockedReason, 1200);
-      }
-      if (safe.upstream.session.notify && typeof safe.upstream.session.notify === 'object') {
-        delete safe.upstream.session.notify.attemptedAt;
-        delete safe.upstream.session.notify.messageSentAt;
-        if (safe.upstream.session.notify.blockedReason) {
-          safe.upstream.session.notify.blockedReason = redactPathLikeText(safe.upstream.session.notify.blockedReason, 1200);
-        }
-      }
-    }
-    if (safe.upstream.userPrompt && typeof safe.upstream.userPrompt === 'object') {
-      delete safe.upstream.userPrompt.transcriptPath;
-      delete safe.upstream.userPrompt.transcriptExists;
-      delete safe.upstream.userPrompt.syncStateFile;
-      delete safe.upstream.userPrompt.scriptPath;
-      delete safe.upstream.userPrompt.checkedAt;
-      delete safe.upstream.userPrompt.attemptedAt;
-      delete safe.upstream.userPrompt.messageSentAt;
-      delete safe.upstream.userPrompt.transcriptLineCount;
-      delete safe.upstream.userPrompt.lastProcessedIndexBefore;
-      if (safe.upstream.userPrompt.blockedReason) {
-        safe.upstream.userPrompt.blockedReason = redactPathLikeText(safe.upstream.userPrompt.blockedReason, 1200);
-      }
-    }
-    if (safe.upstream.preTool && typeof safe.upstream.preTool === 'object') {
-      delete safe.upstream.preTool.syncStateFile;
-      delete safe.upstream.preTool.scriptPath;
-      delete safe.upstream.preTool.checkedAt;
-      delete safe.upstream.preTool.attemptedAt;
-      delete safe.upstream.preTool.injectedAt;
-      delete safe.upstream.preTool.newMessageCount;
-      delete safe.upstream.preTool.changedBlockCount;
-      delete safe.upstream.preTool.lastSeenMessageIdBefore;
-      delete safe.upstream.preTool.toolName;
-      if (safe.upstream.preTool.blockedReason) {
-        safe.upstream.preTool.blockedReason = redactPathLikeText(safe.upstream.preTool.blockedReason, 1200);
-      }
-    }
-    if (safe.upstream.stop && typeof safe.upstream.stop === 'object') {
-      delete safe.upstream.stop.transcriptPath;
-      delete safe.upstream.stop.transcriptExists;
-      delete safe.upstream.stop.syncStateFile;
-      delete safe.upstream.stop.scriptPath;
-      delete safe.upstream.stop.checkedAt;
-      delete safe.upstream.stop.attemptedAt;
-      delete safe.upstream.stop.messageSentAt;
-      delete safe.upstream.stop.transcriptMessageCount;
-      delete safe.upstream.stop.newMessageCount;
-      delete safe.upstream.stop.lastProcessedIndexBefore;
-      if (safe.upstream.stop.blockedReason) {
-        safe.upstream.stop.blockedReason = redactPathLikeText(safe.upstream.stop.blockedReason, 1200);
-      }
-    }
-  }
-
-  if (safe.memory && typeof safe.memory === 'object') {
-    safe.memory = {
-      classification: safe.memory.classification || 'transitional',
-    };
-  }
-
-  if (safe.conversation && typeof safe.conversation === 'object') {
-    safe.conversation = {
-      classification: safe.conversation.classification || 'transitional',
-    };
-  }
-
-  if (safe.guidance && typeof safe.guidance === 'object') {
-    delete safe.guidance.text;
-    delete safe.guidance.preview;
-  }
-  if (safe.manualGuidance && typeof safe.manualGuidance === 'object') {
-    delete safe.manualGuidance.text;
-    delete safe.manualGuidance.preview;
-    if (!safe.guidance) safe.guidance = { ...safe.manualGuidance };
-  }
-
-  if (Object.prototype.hasOwnProperty.call(safe, 'lastRuntimeGuidance')) delete safe.lastRuntimeGuidance;
-  if (Object.prototype.hasOwnProperty.call(safe, 'lastInvocation')) delete safe.lastInvocation;
-
-  if (Array.isArray(safe.missingBackendPieces)) {
-    safe.missingBackendPieces = safe.missingBackendPieces.map((item) => redactPathLikeText(item, 1200) || item);
-  }
-
-  return safe;
-}
-
 // ── In-memory state ───────────────────────────────────────────────────
 const sseAdapter = createSseAdapter();
 const broadcastSSE = sseAdapter.broadcast;
@@ -2842,19 +974,8 @@ const unreadMessageIndex = {
 const cursors = loadJsonSync('cursors.json', {});
 const servers = loadJsonSync('servers.json', {});
 const agentRuntime = loadJsonSync('agent_runtime.json', {});
-const taskGraphs = loadJsonSync('task_graphs.json', {});
 const frameworkPresets = loadJsonSync('framework-presets.json', []);
 function saveFrameworkPresets() { return saveJson('framework-presets.json', frameworkPresets); }
-const taskStoreData = loadJsonSync('tasks.json', []);
-const taskStore = createTaskStore({
-  initialData: taskStoreData,
-  save: (data) => saveJson('tasks.json', data),
-});
-const supervisorSnapshotData = loadJsonSync('supervisor_snapshots.json', {});
-const supervisorSnapshotStore = createSupervisorSnapshotStore({
-  initialData: supervisorSnapshotData,
-  save: (data) => saveJson('supervisor_snapshots.json', data),
-});
 const alertStoreData = loadJsonSync('alerts.json', []);
 const alertStore = createAlertStore({
   initialData: alertStoreData,
@@ -2870,13 +991,10 @@ const localRuntimeSignalDigest = new Map(); // agent -> digest of blocked/mcp/wo
 let localActivitySweepRunning = false;
 let localSwapSweepRunning = false;
 let agentScopeSweepRunning = false;
-let supervisorLifecycleSweepRunning = false;
 const SYSTEM_INFO_LOG = dataPath('system-info.jsonl');
 const AUDIT_LOG = dataPath('audit.jsonl');
-const SUBCONSCIOUS_EVENT_LOG = dataPath('subconscious-events.jsonl');
 const MESSAGE_ARCHIVE_LOG = dataPath('messages-archive.jsonl');
 const DELIVERY_EVENT_LOG = dataPath('message-delivery-events.jsonl');
-const subconsciousEventsByAgent = new Map(); // agent -> event[]
 const pendingHumanTargetCache = new Map(); // agent -> { hasPendingHuman, targets }
 const swapAlertState = {
   active: false,
@@ -3014,9 +1132,15 @@ function syncAgentMachine(agentName, signals) {
     transitionAgent(agentName, 'heartbeat_missing');
     return;
   }
+  if (signals.runtimeDetached) {
+    transitionAgent(agentName, 'runtime_detached');
+    return;
+  }
 
   if (signals.heartbeatPresent) {
     transitionAgent(agentName, 'heartbeat_present');
+  } else if (signals.runtimeAttached) {
+    transitionAgent(agentName, 'runtime_attached');
   } else if (signals.tmuxPresent && m.state === 'offline') {
     transitionAgent(agentName, 'tmux_detected');
   }
@@ -3032,23 +1156,6 @@ function syncAgentMachine(agentName, signals) {
 }
 
 const agentsBeforeNormalization = JSON.stringify(agents);
-
-for (const ev of loadJsonlTailSync(SUBCONSCIOUS_EVENT_LOG, SUBCONSCIOUS_EVENT_HISTORY_LIMIT)) {
-  const agent = normalizeLooseAgentName(ev?.agent);
-  if (!agent) continue;
-  const row = {
-    ...ev,
-    agent,
-    ts: normalizeEventTs(ev?.ts),
-  };
-  const list = subconsciousEventsByAgent.get(agent) || [];
-  list.push(row);
-  if (list.length > SUBCONSCIOUS_EVENT_AGENT_LIMIT) {
-    subconsciousEventsByAgent.set(agent, list.slice(list.length - SUBCONSCIOUS_EVENT_AGENT_LIMIT));
-  } else {
-    subconsciousEventsByAgent.set(agent, list);
-  }
-}
 
 for (const agent of Object.values(agents)) {
   agent.name = agent.name || null;
@@ -3080,19 +1187,8 @@ for (const agent of Object.values(agents)) {
   if (!Object.prototype.hasOwnProperty.call(agent, 'discoveredAt')) {
     agent.discoveredAt = agent.registeredAt || agent.lastSeen || Date.now();
   }
-  agent.agentModelVersion = normalizeAgentModelVersion(agent.agentModelVersion) || null;
-  agent.layoutVersion = normalizeLayoutVersion(agent.layoutVersion) || null;
-  agent.agentId = normalizeAgentId(agent.agentId) || null;
-  agent.homeDir = normalizeWorkspacePath(agent.homeDir) || null;
   agent.workdir = normalizeWorkspacePath(agent.workdir) || null;
-  agent.stateDir = normalizeWorkspacePath(agent.stateDir) || null;
-  agent.subconsciousEnabled = agent.subconsciousEnabled === true
-    ? true
-    : (agent.subconsciousEnabled === false ? false : null);
-  agent.managedProjects = normalizeManagedProjects(agent.managedProjects);
   agent.human = normalizeHumanMeta(agent.human, { preserveLegacy: true });
-  agent.task = normalizeAgentTask(agent.task, agent.name);
-  agent.runtimeProfile = normalizeRuntimeProfile(agent.runtimeProfile);
   agent.kind = inferRecordKind(agent);
   if (agent.kind === 'human') {
     agent.online = false;
@@ -3107,85 +1203,6 @@ for (const agent of Object.values(agents)) {
   if (!agent.name) continue;
   const m = getAgentMachine(agent.name);
   agent.state = m.state;
-}
-
-// ── Startup reconciliation: agent home manifests ──────────────────────
-{
-  let reconciled = 0;
-  for (const agent of Object.values(agents)) {
-    if (!agent.name || !agent.homeDir) continue;
-    if (!isLocalAgentServer(normalizeServer(agent.server), LOCAL_SERVER_ID)) continue;
-    const manifestPath = path.join(agent.homeDir, 'agent.json');
-    try {
-      const manifest = readV1AgentManifest(manifestPath);
-      if (!manifest) continue;
-      let changed = false;
-      if (manifest.task && typeof manifest.task === 'object') {
-        const diskTs = Date.parse(manifest.task.updated_at) || 0;
-        const memTs = Date.parse(agent.task?.updated_at) || 0;
-        if (diskTs > memTs) {
-          agent.task = normalizeAgentTask(manifest.task, agent.name);
-          changed = true;
-        }
-      }
-      if (manifest.runtimeProfile && !agent.runtimeProfile) {
-        agent.runtimeProfile = normalizeRuntimeProfile(manifest.runtimeProfile);
-        if (agent.runtimeProfile) changed = true;
-      }
-      if (changed) reconciled++;
-    } catch { /* skip unreadable manifests */ }
-  }
-  if (reconciled > 0) {
-    saveJson('agents.json', agents);
-    console.log(`[startup] reconciled ${reconciled} agent(s) from home manifests`);
-  }
-}
-
-// ── Startup reconciliation: orphaned agent homes ──────────────────────
-{
-  let orphans = 0;
-  try {
-    for (const homeRoot of allAgentHomeRoots()) {
-      const agentsDir = path.join(homeRoot, 'agents');
-      if (!existsSync(agentsDir)) continue;
-      const entries = readdirSync(agentsDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const manifestPath = path.join(agentsDir, entry.name, 'agent.json');
-        const manifest = readV1AgentManifest(manifestPath);
-        if (!manifest || !manifest.name) continue;
-        if (agents[manifest.name]) continue;
-        const result = ensureAgentRecord(manifest.name, {
-          type: manifest.type || 'agent',
-          homeDir: manifest.homeDir,
-          workdir: manifest.workdir,
-          stateDir: manifest.stateDir,
-          agentModelVersion: manifest.agentModelVersion,
-          layoutVersion: manifest.layoutVersion,
-          agentId: manifest.id,
-          online: false,
-          offlineReason: 'orphan-discovered',
-          task: manifest.task,
-          runtimeProfile: manifest.runtimeProfile,
-          identity: manifest.identity || null,
-          role: manifest.role || null,
-        });
-        if (!result) continue; // tombstoned — skip
-        const { agent: created } = result;
-        if (created) {
-          const m = getAgentMachine(manifest.name);
-          created.state = m.state;
-          orphans++;
-        }
-      }
-    }
-    if (orphans > 0) {
-      saveJson('agents.json', agents);
-      console.log(`[startup] discovered ${orphans} orphaned agent home(s)`);
-    }
-  } catch (e) {
-    console.error(`[startup] orphan scan failed: ${e.message}`);
-  }
 }
 
 const groupsBeforeNormalization = JSON.stringify(groups);
@@ -3341,33 +1358,6 @@ function reserveNextMsgId() {
 
 function saveAgents(immediate = false) { return saveJson('agents.json', agents, { immediate }); }
 
-function writeThruAgentHome(agentName) {
-  const agent = agents[agentName];
-  if (!agent || !agent.homeDir) return;
-  const serverId = normalizeServer(agent.server);
-  if (!isLocalAgentServer(serverId, LOCAL_SERVER_ID)) return;
-  const agentJsonPath = path.join(agent.homeDir, 'agent.json');
-  try {
-    if (!existsSync(agent.homeDir)) return;
-    let disk = {};
-    try { disk = JSON.parse(readFileSync(agentJsonPath, 'utf-8')); } catch { /* new file */ }
-    let changed = false;
-    for (const field of ['task', 'runtimeProfile', 'identity', 'role']) {
-      const next = agent[field] ?? null;
-      const prev = disk[field] ?? null;
-      if (JSON.stringify(next) !== JSON.stringify(prev)) {
-        disk[field] = next;
-        changed = true;
-      }
-    }
-    if (changed) {
-      writeFileSync(agentJsonPath, `${JSON.stringify(disk, null, 2)}\n`, 'utf-8');
-    }
-  } catch (e) {
-    console.error(`writeThruAgentHome(${agentName}): ${e.message}`);
-  }
-}
-
 function saveGroups() { return saveJson('groups.json', groups); }
 
 function invalidateUnreadMessageIndex() {
@@ -3483,7 +1473,6 @@ function saveMessages() {
 function saveCursors() { return saveJson('cursors.json', cursors); }
 function saveServers() { saveJson('servers.json', servers); }
 function saveAgentRuntime(immediate = false) { return saveJson('agent_runtime.json', agentRuntime, { immediate }); }
-function saveTaskGraphs(next = taskGraphStore.dump()) { return saveJson('task_graphs.json', next); }
 function saveLocalActivitySweepState() { saveJson('local_activity_sweep.json', localActivitySweepState); }
 
 function ensureAgentRecord(name, defaults = {}) {
@@ -3516,19 +1505,8 @@ function ensureAgentRecord(name, defaults = {}) {
     manualDown,
     discoveredAt: now,
     registeredAt: Number(defaults.registeredAt) > 0 ? Number(defaults.registeredAt) : now,
-    agentModelVersion: normalizeAgentModelVersion(defaults.agentModelVersion) || null,
-    layoutVersion: normalizeLayoutVersion(defaults.layoutVersion) || null,
-    agentId: normalizeAgentId(defaults.agentId) || null,
-    homeDir: normalizeWorkspacePath(defaults.homeDir) || null,
     workdir: normalizeWorkspacePath(defaults.workdir) || null,
-    stateDir: normalizeWorkspacePath(defaults.stateDir) || null,
-    subconsciousEnabled: defaults.subconsciousEnabled === true
-      ? true
-      : (defaults.subconsciousEnabled === false ? false : null),
-    managedProjects: normalizeManagedProjects(defaults.managedProjects),
     human: normalizeHumanMeta(defaults.human, { preserveLegacy: true }),
-    task: normalizeAgentTask(defaults.task, agentName),
-    runtimeProfile: normalizeRuntimeProfile(defaults.runtimeProfile),
     kind,
   };
   agents[agentName] = agent;
@@ -3600,7 +1578,7 @@ const ALERT_SEVERITY_MAP = {
   agent_blocked: 'warning', mcp_missing: 'warning', agent_offline: 'warning',
   resource_alert: 'warning', agent_rule: 'warning', bridge_warning: 'warning',
   mcp_recovered: 'info', swap_clear: 'info',
-  server_takeover: 'info', supervisor_nudge: 'info', supervisor_escalation: 'warning',
+  server_takeover: 'info',
 };
 const SYSTEM_INFO_RECOVERY_DAMPENER_MS_RAW = Number.parseInt(process.env.SYSTEM_INFO_RECOVERY_DAMPENER_MS || '300000', 10);
 const SYSTEM_INFO_RECOVERY_DAMPENER_MS = Number.isFinite(SYSTEM_INFO_RECOVERY_DAMPENER_MS_RAW) && SYSTEM_INFO_RECOVERY_DAMPENER_MS_RAW > 0
@@ -3917,138 +1895,6 @@ const notificationRouter = new NotificationRouter({
     if (payload.sseEvent) broadcastSSE(payload.sseEvent, payload.sseData || payload);
   },
 });
-
-
-const taskGraphStore = createTaskGraphStore({
-  initialGraphs: taskGraphs,
-  save: (nextGraphs) => saveTaskGraphs(nextGraphs),
-  dispatchMessage: (payload) => dispatchTaskGraphMessage(payload),
-  emitEvent: (eventName, payload) => broadcastSSE(eventName, payload),
-});
-
-function buildTaskGraphDispatchKey(graphId, nodeId) {
-  const graphPart = normalizeOptionalText(graphId, 255);
-  const nodePart = normalizeOptionalText(nodeId, 255);
-  return graphPart && nodePart ? `task_graph_dispatch:${graphPart}:${nodePart}` : null;
-}
-
-function findTaskGraphDispatchMessage(graphId, nodeId, dispatchKey = null) {
-  const normalizedGraphId = normalizeOptionalText(graphId, 255);
-  const normalizedNodeId = normalizeOptionalText(nodeId, 255);
-  const normalizedDispatchKey = normalizeOptionalText(dispatchKey, 512)
-    || buildTaskGraphDispatchKey(normalizedGraphId, normalizedNodeId);
-  if (!normalizedGraphId || !normalizedNodeId) return null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    const schema = msg?.schema;
-    if (schema?.kind !== 'task_graph_dispatch') continue;
-    const payload = schema?.payload && typeof schema.payload === 'object' && !Array.isArray(schema.payload)
-      ? schema.payload
-      : {};
-    const payloadDispatchKey = normalizeOptionalText(payload.dispatchKey ?? payload.dispatch_key, 512);
-    const payloadGraphId = normalizeOptionalText(payload.graphId ?? payload.graph_id, 255);
-    const payloadNodeId = normalizeOptionalText(payload.nodeId ?? payload.node_id, 255);
-    if (normalizedDispatchKey && payloadDispatchKey === normalizedDispatchKey) return msg;
-    if (payloadGraphId === normalizedGraphId && payloadNodeId === normalizedNodeId) return msg;
-  }
-  return null;
-}
-
-function dispatchTaskGraphMessage(payload = {}) {
-  const schema = payload?.schema && typeof payload.schema === 'object' && !Array.isArray(payload.schema)
-    ? payload.schema
-    : {};
-  const schemaPayload = schema.payload && typeof schema.payload === 'object' && !Array.isArray(schema.payload)
-    ? schema.payload
-    : {};
-  const graphId = normalizeOptionalText(schemaPayload.graphId ?? schemaPayload.graph_id, 255);
-  const nodeId = normalizeOptionalText(schemaPayload.nodeId ?? schemaPayload.node_id, 255);
-  const dispatchKey = normalizeOptionalText(schemaPayload.dispatchKey ?? schemaPayload.dispatch_key, 512)
-    || buildTaskGraphDispatchKey(graphId, nodeId);
-  const existing = findTaskGraphDispatchMessage(graphId, nodeId, dispatchKey);
-  if (existing) return existing;
-  return dispatchInternalDirectMessage({
-    ...payload,
-    schema: {
-      ...schema,
-      kind: 'task_graph_dispatch',
-      version: Number(schema.version) || 1,
-      payload: {
-        ...schemaPayload,
-        dispatchKey,
-        graphId,
-        nodeId,
-      },
-    },
-  });
-}
-
-function taskGraphErrorStatus(error) {
-  switch (error?.code) {
-    case 'graph_not_found':
-    case 'node_not_found':
-      return 404;
-    case 'graph_exists':
-      return 409;
-    case 'graph_persistence_failed':
-    case 'graph_dispatch_failed':
-      return 503;
-    default:
-      return 400;
-  }
-}
-
-function respondTaskGraphError(res, error, fallback = 'task graph error') {
-  return res.status(taskGraphErrorStatus(error)).json({ error: error?.message || fallback });
-}
-
-function isTaskGraphDurabilityError(error) {
-  return error?.code === 'graph_persistence_failed' || error?.code === 'graph_dispatch_failed';
-}
-
-function handleTaskGraphMessageHook(msg) {
-  const kind = normalizeOptionalText(msg?.schema?.kind, 128);
-  if (kind !== 'task_graph_result' && kind !== 'task_graph_failed') return null;
-  const payload = (msg?.schema?.payload && typeof msg.schema.payload === 'object' && !Array.isArray(msg.schema.payload))
-    ? msg.schema.payload
-    : null;
-  if (!payload) return null;
-  const graphId = normalizeOptionalText(payload.graphId ?? payload.graph_id, 255);
-  const nodeId = normalizeOptionalText(payload.nodeId ?? payload.node_id, 255);
-  if (!graphId || !nodeId) return null;
-  const graph = taskGraphStore.getGraph(graphId);
-  const node = taskGraphStore.getNode(graphId, nodeId);
-  if (!graph || !node || graph.status !== 'active') return null;
-  if (!['pending', 'dispatched', 'active'].includes(node.status)) return null;
-  if (String(msg?.from || '').trim().toLowerCase() !== String(node.assignee || '').trim().toLowerCase()) return null;
-  if (node.message_id && normalizeOptionalText(msg?.reply_to, 255) !== node.message_id) return null;
-
-  const patch = kind === 'task_graph_result'
-    ? {
-      status: 'complete',
-      result: Object.prototype.hasOwnProperty.call(payload, 'result') ? payload.result : null,
-    }
-    : {
-      status: 'failed',
-      error: normalizeOptionalText(payload.error, 4000) || 'task graph node failed',
-    };
-
-  try {
-    taskGraphStore.updateNode(graphId, nodeId, patch);
-    const advanced = taskGraphStore.advanceGraph(graphId) || taskGraphStore.getGraph(graphId);
-    return {
-      handled: true,
-      graphId,
-      nodeId,
-      status: patch.status,
-      graphStatus: advanced?.status || graph.status,
-    };
-  } catch (error) {
-    if (isTaskGraphDurabilityError(error)) throw error;
-    console.warn(`task graph message hook ignored (${graphId}/${nodeId}): ${error?.message || error}`);
-    return null;
-  }
-}
 
 // ── Helpers ───────────────────────────────────────────────────────────
 function relativeTime(ts) {
@@ -4408,14 +2254,6 @@ function cleanupDeletedAgentRuntimeState(name) {
   scopePressureState.delete(name);
   notificationRouter.clearAgent(name);
 
-  // Clean up supervisor state for the deleted agent after the tombstone is durable.
-  try {
-    supervisorSnapshotStore.removeTarget(name);
-  } catch (error) {
-    console.warn(`[supervisor] failed to remove snapshot for deleted agent '${name}': ${error?.message || error}`);
-  }
-  try { killSupervisorTmux(`supervisor-${name}`); } catch { /* tmux not available */ }
-
   const agentDataDir = agentDataPath(name);
   if (existsSync(agentDataDir)) {
     try {
@@ -4491,7 +2329,6 @@ function buildDuplicateMessageResponse(msg) {
     duplicate: true,
     warnings: [],
     delivery: { suppressed: msg.suppressedRecipients || [], targetKind: null },
-    taskGraph: null,
   };
 }
 
@@ -4595,65 +2432,6 @@ function dispatchStoredMessage(msg, options = {}) {
   }
   return { ok: true, msg };
 }
-
-function dispatchInternalDirectMessage(payload = {}) {
-  const fromName = normalizeAgentName(payload.from) || (typeof payload.from === 'string' ? payload.from.trim() : '') || 'system';
-  const toName = normalizeAgentName(payload.to) || (typeof payload.to === 'string' ? payload.to.trim() : '');
-  if (!toName) throw new Error('to required');
-  const type = typeof payload.type === 'string' ? payload.type.trim().toLowerCase() : 'inform';
-  if (!['inform', 'request', 'reply'].includes(type)) {
-    throw new Error('invalid type');
-  }
-  const priority = normalizeMessagePriority(payload.priority);
-  if (!priority) throw new Error('invalid priority');
-  const normalizedSchema = normalizeMessageSchema(payload.schema);
-  if (normalizedSchema.error) throw new Error(normalizedSchema.error);
-  const summary = normalizeOptionalText(payload.summary, 4000);
-  const full = typeof payload.full === 'string' ? payload.full.trim() : '';
-  if (!summary) throw new Error('summary required');
-  const idReservation = reserveNextMsgId();
-  if (!idReservation.ok) {
-    throw new Error(idReservation.error || 'message id reservation failed');
-  }
-
-  const msg = {
-    id: idReservation.id,
-    ts: Date.now(),
-    from: fromName,
-    to: toName,
-    group: null,
-    type,
-    priority,
-    summary,
-    full,
-    mentions: [],
-    reply_to: null,
-    source: 'system',
-    sourceRoom: null,
-    viewToken: createMessageViewToken(),
-  };
-  if (normalizedSchema.value) msg.schema = normalizedSchema.value;
-  const senderIsAgent = fromName !== 'system' && isAgentRecord(agents[fromName]);
-  const directTargetKind = isAgentRecord(agents[toName]) ? 'agent' : 'human';
-  const result = dispatchStoredMessage(msg, { senderIsAgent, directTargetKind });
-  if (!result.ok) throw new Error(result.error || 'message persistence failed');
-  return result.msg;
-}
-
-const supervisorActionEngine = createSupervisorActionEngine({
-  snapshotStore: supervisorSnapshotStore,
-  sendMessage: (payload) => dispatchInternalDirectMessage(payload),
-  broadcastSSE,
-  alertStore,
-});
-
-const supervisorLifecycleManager = createSupervisorLifecycleManager({
-  getAgents: () => agents,
-  getRuntime: (name) => ensureAgentRuntimeRecord(name),
-  snapshotStore: supervisorSnapshotStore,
-  isAgentRecord,
-  broadcastSSE,
-});
 
 function normalizeInboxGateReason(value) {
   const raw = (typeof value === 'string') ? value.trim() : '';
@@ -5240,13 +3018,13 @@ function applyRuntimeObservation(agentName, payload = {}) {
     const wasManualDown = agent.manualDown === true;
 
     if (mcpNow === false && !wasManualDown) {
-      if (!agent.tmux || !String(agent.tmux).trim()) { agent.tmux = `${agentName}:0.0`; agentChanged = true; }
+      if (!usesHostTransport(agent) && (!agent.tmux || !String(agent.tmux).trim())) { agent.tmux = `${agentName}:0.0`; agentChanged = true; }
       // online/manualDown driven by machine below
       if (agent.offlineReason !== 'mcp-missing:auto') { agent.offlineReason = 'mcp-missing:auto'; agentChanged = true; }
       if (agent.lastSeen !== now) { agent.lastSeen = now; agentChanged = true; }
     } else if (mcpNow === true) {
       const recoverable = agent.offlineReason === 'mcp-missing:auto' || !wasOnline;
-      if (!agent.tmux || !String(agent.tmux).trim()) { agent.tmux = `${agentName}:0.0`; agentChanged = true; }
+      if (!usesHostTransport(agent) && (!agent.tmux || !String(agent.tmux).trim())) { agent.tmux = `${agentName}:0.0`; agentChanged = true; }
       // online/manualDown driven by machine below
       if (agent.offlineReason === 'mcp-missing:auto') { agent.offlineReason = null; agentChanged = true; }
       if (agent.lastSeen !== now) { agent.lastSeen = now; agentChanged = true; }
@@ -5942,6 +3720,38 @@ function pruneEphemeralAgents(names = [], reason = 'ephemeral-prune') {
   // Intentionally silent: ephemeral audit agent pruning is routine housekeeping.
 }
 
+// Host-transport agents have no tmux pane: they stay online while their host heartbeats
+// (attach happens on each heartbeat) and are detached here once the heartbeat goes stale.
+function refreshHostTransportLiveness(now = Date.now()) {
+  let agentsChanged = false;
+  let runtimeChanged = false;
+  for (const agent of Object.values(agents)) {
+    if (!isAgentRecord(agent) || !usesHostTransport(agent)) continue;
+    if (agent.manualDown === true || agent.online !== true) continue;
+    const runtime = ensureAgentRuntimeRecord(agent.name);
+    const heartbeatAt = Number(runtime?.hostHeartbeatAt) || 0;
+    if (heartbeatAt > 0 && now - heartbeatAt <= HOST_HEARTBEAT_TTL_MS) continue;
+    syncAgentMachine(agent.name, { runtimeDetached: true });
+    if (agent.online === true) continue;
+    agentsChanged = true;
+    agent.offlineReason = 'host-missing:auto';
+    agent.lastSeen = now;
+    if (runtime && setRuntimeActivityFields(runtime, {
+      activeNow: false,
+      activeDurationSec: 0,
+      idleDurationSec: 0,
+    })) {
+      runtime.updatedAt = now;
+      runtimeChanged = true;
+    }
+    maybeEmitUnexpectedOfflineAlert(agent.name, 'host-missing:auto', {
+      server: normalizeServer(agent.server) || 'local',
+      detail: `app-server host heartbeat older than ${HOST_HEARTBEAT_TTL_MS}ms`,
+    });
+  }
+  return { agentsChanged, runtimeChanged };
+}
+
 async function sweepLocalActivityDurations() {
   const nowSec = Math.floor(Date.now() / 1000);
   const nowMs = Date.now();
@@ -5956,6 +3766,7 @@ async function sweepLocalActivityDurations() {
 
   for (const agent of Object.values(agents)) {
     if (!isAgentRecord(agent)) continue;
+    if (usesHostTransport(agent)) continue; // no pane to inspect; see refreshHostTransportLiveness()
     const serverId = normalizeServer(agent.server);
     if (!isLocalAgentServer(serverId, LOCAL_SERVER_ID)) continue;
     localRuntimeAgents.add(agent.name);
@@ -6193,6 +4004,10 @@ async function sweepLocalActivityDurations() {
       agentsChanged = true;
     }
   }
+
+  const hostLiveness = refreshHostTransportLiveness(nowMs);
+  if (hostLiveness.runtimeChanged) runtimeChanged = true;
+  if (hostLiveness.agentsChanged) agentsChanged = true;
 
   if (runtimeChanged) saveAgentRuntime();
   if (agentsChanged) saveAgents();
@@ -6452,12 +4267,10 @@ function runAsyncSweep(label, fn, stateKey) {
   if (stateKey === 'localActivity' && localActivitySweepRunning) return;
   if (stateKey === 'localSwap' && localSwapSweepRunning) return;
   if (stateKey === 'agentScope' && agentScopeSweepRunning) return;
-  if (stateKey === 'supervisorLifecycle' && supervisorLifecycleSweepRunning) return;
 
   if (stateKey === 'localActivity') localActivitySweepRunning = true;
   if (stateKey === 'localSwap') localSwapSweepRunning = true;
   if (stateKey === 'agentScope') agentScopeSweepRunning = true;
-  if (stateKey === 'supervisorLifecycle') supervisorLifecycleSweepRunning = true;
 
   Promise.resolve()
     .then(fn)
@@ -6468,7 +4281,6 @@ function runAsyncSweep(label, fn, stateKey) {
       if (stateKey === 'localActivity') localActivitySweepRunning = false;
       if (stateKey === 'localSwap') localSwapSweepRunning = false;
       if (stateKey === 'agentScope') agentScopeSweepRunning = false;
-      if (stateKey === 'supervisorLifecycle') supervisorLifecycleSweepRunning = false;
     });
 }
 
@@ -6535,12 +4347,17 @@ function getAgentDeliveryState(name) {
   };
 }
 
+// Persisted by the retired per-agent home layout; left on disk, never served.
+const RETIRED_AGENT_HOME_FIELDS = ['agentModelVersion', 'layoutVersion', 'agentId', 'homeDir', 'stateDir', 'managedProjects', 'runtimeProfile'];
+
 function serializeAgent(agent) {
   const deliveryState = getAgentDeliveryState(agent.name);
   const runtime = ensureAgentRuntimeRecord(agent.name);
   const machine = getAgentMachine(agent.name);
+  const record = { ...agent };
+  for (const field of RETIRED_AGENT_HOME_FIELDS) delete record[field];
   return {
-    ...agent,
+    ...record,
     server: normalizeServer(agent.server),
     state: machine.state,
     healthy: machine.healthy,
@@ -6555,19 +4372,8 @@ function serializeAgent(agent) {
     blockedReason: runtime?.blockedReason || null,
     blockedTier: normalizeBlockedTier(runtime?.blockedTier, null),
     blockedSince: runtime?.blockedSince || null,
-    agentModelVersion: normalizeAgentModelVersion(agent.agentModelVersion) || null,
-    layoutVersion: normalizeLayoutVersion(agent.layoutVersion) || null,
-    agentId: normalizeAgentId(agent.agentId) || null,
-    homeDir: normalizeWorkspacePath(agent.homeDir) || null,
     workdir: normalizeWorkspacePath(agent.workdir) || null,
-    stateDir: normalizeWorkspacePath(agent.stateDir) || null,
-    subconsciousEnabled: agent.subconsciousEnabled === true
-      ? true
-      : (agent.subconsciousEnabled === false ? false : null),
-    managedProjects: normalizeManagedProjects(agent.managedProjects),
     human: normalizeHumanMeta(agent.human),
-    task: normalizeAgentTask(agent.task, agent.name),
-    runtimeProfile: redactRuntimeProfileSecrets(normalizeRuntimeProfile(agent.runtimeProfile)),
     environment: VALID_ENVIRONMENTS.has(agent.environment) ? agent.environment : classifyEnvironment(agent.name),
     activeNow: normalizeRuntimeActiveNow(runtime?.activeNow),
     activeDurationSec: Number(runtime?.activeDurationSec) || 0,
@@ -6668,6 +4474,7 @@ function applyServerHeartbeat(serverId, payload = {}, sourceIp = null) {
     if (!ensured) continue;
     const agent = ensured.agent;
     if (ensured.created) agentsChanged = true;
+    if (usesHostTransport(agent)) continue; // liveness comes from its host heartbeat
     if (!isAgentRecord(agent)) {
       agent.kind = 'agent';
       if (!Number(agent.registeredAt)) agent.registeredAt = now;
@@ -6709,6 +4516,7 @@ function applyServerHeartbeat(serverId, payload = {}, sourceIp = null) {
   for (const agent of Object.values(agents)) {
     if (normalizeServer(agent.server) !== serverId) continue;
     if (liveSet.has(agent.name)) continue;
+    if (usesHostTransport(agent)) continue; // not a tmux session; see refreshHostTransportLiveness()
     const wasOnline = agent.online === true;
     const wasManualDown = agent.manualDown === true;
     const reason = `heartbeat-missing:${serverId}`;
@@ -6802,7 +4610,6 @@ const catchupCursor = new Map();
 const catchupPushCursor = new Map();
 const pushNotifySkipLog = new Map();
 const SYSTEM_CATCHUP_SCHEMA_KIND = 'system_catchup';
-const SYSTEM_TASK_ASSIGNED_SCHEMA_KIND = 'system_task_assigned';
 
 function isSystemCatchupMessage(msg) {
   return normalizeOptionalText(msg?.schema?.kind, 128) === SYSTEM_CATCHUP_SCHEMA_KIND;
@@ -6978,6 +4785,18 @@ async function notifyAgentCatchup(agentName, reason = 'online') {
 
 async function pushNotify(agentName, msg) {
   const agent = agents[agentName];
+  if (usesHostTransport(agent)) {
+    // The dashboard queue types into tmux panes; app-server hosts are fed by push-relay.
+    appendDeliveryEvent({
+      type: 'push.not_queued',
+      source: 'backend',
+      messageId: msg?.id,
+      messageIds: msg?.id ? [msg.id] : [],
+      agent: agentName,
+      reason: 'host-transport-relay-expected',
+    });
+    return pushNotifyStatus({ terminal: true, reason: 'host-transport-relay-expected' });
+  }
   if (!agent?.tmux) {
     logPushNotifySkip(agentName, 'missing-tmux-target');
     appendDeliveryEvent({
@@ -7068,8 +4887,12 @@ async function pushNotify(agentName, msg) {
     const humanHint = hasHuman
       ? (hasOperatorHuman || hasNonMatrixHuman ? ' This includes messages from your human operator.' : ' This includes human messages (via Matrix).')
       : '';
+    const hasGroupUnread = unread.some(m => m.group);
+    const groupReplyHint = hasMcp && hasGroupUnread
+      ? ' Reply to group messages in their group with post(group=...), not send_message.'
+      : '';
     const processHint = hasMcp
-      ? ' FIRST ACTION: call check_inbox() now. Read ALL messages there before doing anything else. DO ALL JOBS before replying. After ALL WORK is done, send required replies.'
+      ? ` FIRST ACTION: call check_inbox() now. Read ALL messages there before doing anything else. DO ALL JOBS before replying. After ALL WORK is done, send required replies.${groupReplyHint}`
       : ' Read ALL messages first. DO ALL JOBS before replying. After ALL WORK is done, send required replies.';
 
     if (hasMcp) {
@@ -7194,7 +5017,6 @@ async function pushNotify(agentName, msg) {
 const app = express();
 app.set('trust proxy', 'loopback');  // trust nginx on localhost, use X-Forwarded-For for real IP
 const API_TOKEN = process.env.API_TOKEN;
-const SUBCONSCIOUS_EVENT_TOKEN = normalizeOptionalText(process.env.AGENTCHAT_SUBCONSCIOUS_EVENT_TOKEN, 512);
 app.use((req, res, next) => {
   // Skip global JSON parser for large-upload routes (they have route-specific limits).
   if (req.method === 'POST' && (req.path.endsWith('/avatar') || req.path === '/api/media/stage')) return next();
@@ -7213,7 +5035,6 @@ app.use('/api', (req, res, next) => {
 });
 app.use('/api', createApiAuthMiddleware({
   apiToken: API_TOKEN,
-  subconsciousEventToken: SUBCONSCIOUS_EVENT_TOKEN,
   isLocalRequest,
 }));
 
@@ -7261,151 +5082,6 @@ app.get('/health', (_req, res) => {
       messageCount: messages.length,
     }),
   });
-});
-
-// ── Supervisor audit (v2 — per-agent supervisor snapshot store) ───────
-const _tokenFromSupervisorTarget = r => `supervisor-${r.params?.target || ''}`;
-function respondSupervisorSnapshotError(res, error, fallbackMessage) {
-  if (error.code === 'snapshot_persistence_failed') return res.status(503).json({ error: error.message });
-  if (error.code) return res.status(400).json({ error: error.message });
-  return res.status(500).json({ error: fallbackMessage });
-}
-
-app.patch('/api/supervisor-state/:target', requireAgentToken(_tokenFromSupervisorTarget), (req, res) => {
-  const target = normalizeAgentName(req.params.target);
-  if (!target) return res.status(400).json({ error: 'invalid target agent name' });
-  const supervisorName = `supervisor-${target}`;
-  // Require supervisor agent to be registered
-  if (!isAgentRecord(agents[supervisorName])) {
-    return res.status(403).json({ error: `supervisor agent '${supervisorName}' is not registered` });
-  }
-  // Fail closed: require token to be provisioned (not just registered)
-  if (!agentTokens.get(supervisorName)) {
-    return res.status(403).json({ error: `supervisor agent '${supervisorName}' has no token provisioned` });
-  }
-
-  try {
-    // Renew lease BEFORE assessment so lifecycleState is accurate
-    supervisorSnapshotStore.renewLease(target, supervisorName);
-    const { snapshot, event } = supervisorSnapshotStore.updateAssessment(target, supervisorName, req.body || {});
-    broadcastSSE('supervisor_audit', event);
-    supervisorActionEngine.evaluateAction(target, snapshot);
-    return res.json({ ok: true, snapshot });
-  } catch (error) {
-    return respondSupervisorSnapshotError(res, error, 'failed to update supervisor state');
-  }
-});
-
-app.post('/api/supervisor-state/:target/heartbeat', requireAgentToken(_tokenFromSupervisorTarget), (req, res) => {
-  const target = normalizeAgentName(req.params.target);
-  if (!target) return res.status(400).json({ error: 'invalid target agent name' });
-  const supervisorName = `supervisor-${target}`;
-  if (!isAgentRecord(agents[supervisorName])) {
-    return res.status(403).json({ error: `supervisor agent '${supervisorName}' is not registered` });
-  }
-  if (!agentTokens.get(supervisorName)) {
-    return res.status(403).json({ error: `supervisor agent '${supervisorName}' has no token provisioned` });
-  }
-  supervisorSnapshotStore.renewLease(target, supervisorName);
-  return res.json({ ok: true, target, leaseRenewed: true });
-});
-
-app.get('/api/supervisor/status', (_req, res) => {
-  res.json(supervisorSnapshotStore.getStatus(agents));
-});
-
-app.get('/api/supervisor/agents', (_req, res) => {
-  // Iterate live candidate set, enrich with snapshot store
-  const agentList = Object.values(agents).filter(isAgentRecord);
-  const summaries = agentList.map(a => {
-    const snapshot = supervisorSnapshotStore.getTarget(a.name);
-    return {
-      name: a.name,
-      online: a.online,
-      task: a.task || null,
-      state: snapshot ? {
-        lastStatus: snapshot.state,
-        classification: snapshot.classification,
-        consecutiveNegative: snapshot.consecutiveNegative,
-        lastReason: snapshot.reason,
-        lastJudgedAt: snapshot.assessed_at_ms || null,
-        lifecycleState: snapshot.lifecycleState,
-      } : null,
-    };
-  });
-  res.json({
-    status: supervisorSnapshotStore.getStatus(agents),
-    agents: summaries,
-  });
-});
-
-app.get('/api/supervisor/agents/:name', (req, res) => {
-  const agentName = normalizeAgentName(req.params.name);
-  if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
-  if (!isAgentRecord(agents[agentName])) return res.status(404).json({ error: 'agent not found' });
-  const limitRaw = Number.parseInt(req.query.limit, 10);
-  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 500) : 120;
-  const snapshot = supervisorSnapshotStore.getTarget(agentName);
-  const agentEvents = supervisorSnapshotStore.getEvents(agentName, limit);
-  const agent = agents[agentName];
-  return res.json({
-    name: agentName,
-    task: agent.task || null,
-    state: snapshot ? {
-      lastStatus: snapshot.state,
-      classification: snapshot.classification,
-      consecutiveNegative: snapshot.consecutiveNegative,
-      lastReason: snapshot.reason,
-      lastDomain: snapshot.domain,
-      lastPattern: snapshot.pattern,
-      lastSuggestion: snapshot.suggested_action,
-      lastJudgedAt: snapshot.assessed_at_ms || null,
-      lastWarningAt: snapshot.lastWarningAt,
-      lastNudgeAt: snapshot.lastNudgeAt,
-      lastNudgeCount: snapshot.lastNudgeCount,
-      lastEscalationAt: snapshot.lastEscalationAt,
-      lastEscalationCount: snapshot.lastEscalationCount,
-      lastEventId: snapshot.lastEventId,
-      lifecycleState: snapshot.lifecycleState,
-    } : null,
-    latest: agentEvents.length ? agentEvents[agentEvents.length - 1] : null,
-    events: agentEvents,
-  });
-});
-
-app.get('/api/supervisor/control', (_req, res) => {
-  return res.json(supervisorSnapshotStore.getControl(agents));
-});
-
-app.post('/api/supervisor/control', requireBearer, (req, res) => {
-  const body = req.body || {};
-
-  if (Object.prototype.hasOwnProperty.call(body, 'allowedAgents')) {
-    return res.status(400).json({
-      error: 'allowedAgents is read-only in per-agent supervisor model — provision/deprovision supervisor agents to change membership',
-    });
-  }
-
-  if (!Object.prototype.hasOwnProperty.call(body, 'enabled')) {
-    return res.status(400).json({ error: 'no control fields provided' });
-  }
-
-  if (typeof body.enabled !== 'boolean') {
-    return res.status(400).json({ error: 'enabled must be boolean' });
-  }
-
-  try {
-    supervisorSnapshotStore.setEnabled(body.enabled);
-    if (body.enabled) {
-      try { supervisorLifecycleManager.sweepAll(); } catch (_) { /* best-effort */ }
-    }
-    const control = supervisorSnapshotStore.getControl(agents);
-    const status = supervisorSnapshotStore.getStatus(agents);
-    auditLog(req, { summary: { enabled: body.enabled } });
-    return res.json({ ok: true, control, status });
-  } catch (error) {
-    return respondSupervisorSnapshotError(res, error, 'failed to update supervisor control');
-  }
 });
 
 // ── Server heartbeats ─────────────────────────────────────────────────
@@ -7585,7 +5261,6 @@ sseAdapter.installRoute(app, '/api/stream');
 const _tokenFromBody = r => r.body?.from || r.body?.name || '';
 const _tokenFromName = r => r.params?.name || '';
 const _tokenFromAgent = r => r.body?.agent || r.params?.agent || r.query?.agent || '';
-const _tokenFromNodeAssignee = r => { const g = taskGraphStore.getGraph(r.params?.id); return g?.nodes?.[r.params?.nodeId]?.assignee || ''; };
 app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) => {
   const {
     name,
@@ -7594,63 +5269,41 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
     type: agentType,
     identity,
     server,
-    agentModelVersion,
-    layoutVersion,
-    agentId,
-    homeDir,
     workdir,
-    stateDir,
-    presetId,
-    subconsciousEnabled,
-    managedProjects,
     human,
-    task,
-    runtimeProfile,
     environment,
+    transport,
+    hostPid,
   } = req.body;
   if (!name) return res.status(400).json({ error: 'name required' });
-  if (task !== undefined && task !== null && !normalizeAgentTask(task, normalizeAgentName(name) || String(name || '').trim())) {
-    return res.status(400).json({ error: 'invalid task payload' });
-  }
-  if (runtimeProfile !== undefined && runtimeProfile !== null && !normalizeRuntimeProfile(runtimeProfile)) {
-    return res.status(400).json({ error: 'invalid runtimeProfile payload' });
-  }
   refreshServerLiveness();
   const agentName = normalizeAgentName(name);
   if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
   if (deletedAgentTombstones[agentName]) return res.status(410).json({ error: 'agent permanently deleted', tombstone: deletedAgentTombstones[agentName] });
+  const requestedTransport = normalizeAgentTransport(transport);
+  if (requestedTransport === undefined) return res.status(400).json({ error: 'invalid transport' });
   const existing = agents[agentName] || {};
   const existingOnline = Boolean(existing.online);
   const normalizedServer = normalizeServer(server);
   const resolvedServer = normalizedServer ?? (isLocalRequest(req) ? 'local' : normalizeServer(existing.server));
-  const resolvedTmux = tmux ?? existing.tmux ?? null;
-  const resolvedOnline = resolvedTmux ? true : Boolean(existing.online);
+  // Registering a tmux target means tmux transport; an explicit transport wins; otherwise keep the old one.
+  const resolvedTransport = transport !== undefined
+    ? requestedTransport
+    : (tmux ? null : (normalizeAgentTransport(existing.transport) || null));
+  const hostTransport = resolvedTransport === HOST_TRANSPORT;
+  const resolvedTmux = hostTransport ? null : (tmux ?? existing.tmux ?? null);
+  const resolvedOnline = hostTransport ? true : (resolvedTmux ? true : Boolean(existing.online));
+  const resolvedHostPid = Number.isSafeInteger(Number(hostPid)) && Number(hostPid) > 0
+    ? Number(hostPid)
+    : (hostTransport ? (existing.hostPid ?? null) : null);
   const persistenceSnapshot = snapshotAgentPersistenceState(agentName);
-  // Resolve preset into runtimeProfile if presetId is provided
-  let resolvedRuntimeProfile = runtimeProfile;
-  let presetFramework = null;
-  if (presetId && typeof presetId === 'string') {
-    const preset = frameworkPresets.find(p => p.id === presetId);
-    if (!preset) return res.status(400).json({ error: `unknown preset: ${presetId}` });
-    presetFramework = preset.framework || null;
-    resolvedRuntimeProfile = {
-      primary: {
-        framework: preset.framework || null,
-        provider: preset.provider || null,
-        model: preset.model || null,
-        reasoning: preset.reasoning || null,
-        ...(preset.extraArgs ? { extraArgs: preset.extraArgs } : {}),
-        ...(preset.apiBaseUrl ? { apiBaseUrl: preset.apiBaseUrl } : {}),
-        ...(preset.apiKey ? { apiKey: preset.apiKey } : {}),
-      },
-    };
-  }
+  const runtimeSnapshot = snapshotAgentRuntimeState(agentName);
   agents[agentName] = {
     name: agentName,
     role: role ?? existing.role ?? null,
     identity: identity ?? existing.identity ?? null,
     tmux: resolvedTmux,
-    type: presetFramework ?? agentType ?? existing.type ?? 'agent',
+    type: agentType ?? existing.type ?? 'agent',
     kind: 'agent',
     server: resolvedServer,
     online: resolvedOnline,
@@ -7659,36 +5312,20 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
     manualDown: resolvedOnline ? false : (existing.manualDown === true),
     registeredAt: existing.registeredAt || Date.now(),
     discoveredAt: existing.discoveredAt || existing.registeredAt || Date.now(),
-    agentModelVersion: normalizeAgentModelVersion(agentModelVersion)
-      || normalizeAgentModelVersion(existing.agentModelVersion)
-      || null,
-    layoutVersion: normalizeLayoutVersion(layoutVersion)
-      || normalizeLayoutVersion(existing.layoutVersion)
-      || null,
-    agentId: normalizeAgentId(agentId) || normalizeAgentId(existing.agentId) || null,
-    homeDir: normalizeWorkspacePath(homeDir) || normalizeWorkspacePath(existing.homeDir) || null,
     workdir: normalizeWorkspacePath(workdir) || normalizeWorkspacePath(existing.workdir) || null,
-    stateDir: normalizeWorkspacePath(stateDir) || normalizeWorkspacePath(existing.stateDir) || null,
-    subconsciousEnabled: subconsciousEnabled === true
-      ? true
-      : (subconsciousEnabled === false
-        ? false
-        : (existing.subconsciousEnabled === true
-          ? true
-          : (existing.subconsciousEnabled === false ? false : null))),
-    managedProjects: Array.isArray(managedProjects)
-      ? normalizeManagedProjects(managedProjects)
-      : normalizeManagedProjects(existing.managedProjects),
     human: mergeHumanMeta(existing.human, human),
-    task: task !== undefined
-      ? normalizeAgentTask(task, agentName)
-      : normalizeAgentTask(existing.task, agentName),
-    runtimeProfile: resolvedRuntimeProfile !== undefined
-      ? mergeRuntimeProfileApiKeys(normalizeRuntimeProfile(resolvedRuntimeProfile), normalizeRuntimeProfile(existing.runtimeProfile))
-      : normalizeRuntimeProfile(existing.runtimeProfile),
     environment: (VALID_ENVIRONMENTS.has(environment) ? environment : null)
       || existing.environment || classifyEnvironment(agentName),
+    ...(hostTransport ? { transport: HOST_TRANSPORT, hostPid: resolvedHostPid } : {}),
   };
+  if (hostTransport) {
+    // Registration is the host's first liveness proof; heartbeats keep it fresh.
+    const runtime = ensureAgentRuntimeRecord(agentName);
+    if (runtime) {
+      runtime.hostHeartbeatAt = Date.now();
+      setRuntimeObservation(runtime, { observerSource: 'host-heartbeat', observerServer: resolvedServer, observedAt: runtime.hostHeartbeatAt });
+    }
+  }
   if (resolvedOnline) {
     const isLocal = isLocalAgentServer(resolvedServer, LOCAL_SERVER_ID);
     if (isLocal && resolvedTmux) {
@@ -7700,15 +5337,21 @@ app.post('/api/agents', requireAgentToken(r => r.body?.name || ''), (req, res) =
     }
   }
   if (!saveAgentsOrRollback(agentName, persistenceSnapshot)) {
+    restoreAgentRuntimeState(agentName, runtimeSnapshot);
     return res.status(503).json({ error: 'agents persistence failed' });
   }
-  writeThruAgentHome(agentName);
+  if (hostTransport && !saveAgentRuntime(true)) {
+    restoreAgentPersistenceState(agentName, persistenceSnapshot);
+    restoreAgentRuntimeState(agentName, runtimeSnapshot);
+    saveAgents(true);
+    return res.status(503).json({ error: 'agent runtime persistence failed' });
+  }
   if (!existingOnline && resolvedOnline) {
     notifyAgentCatchup(agentName, 'agent-online-update').catch((e) => {
       console.error(`catchup notify failed for ${agentName}:`, e.message);
     });
   }
-  auditLog(req, { agent: agentName, summary: { type: agentType, server: resolvedServer, online: resolvedOnline } });
+  auditLog(req, { agent: agentName, summary: { type: agentType, server: resolvedServer, online: resolvedOnline, ...(hostTransport ? { transport: HOST_TRANSPORT } : {}) } });
   res.json({ ok: true, agent: serializeAgent(agents[agentName]) });
 });
 
@@ -7726,25 +5369,10 @@ app.patch('/api/agents/:name', requireAgentToken(_tokenFromName), (req, res) => 
     online,
     offlineReason,
     manualDown,
-    agentModelVersion,
-    layoutVersion,
-    agentId,
-    homeDir,
     workdir,
-    stateDir,
-    subconsciousEnabled,
-    managedProjects,
     human,
-    task,
-    runtimeProfile,
     environment,
   } = req.body;
-  if (task !== undefined && task !== null && !normalizeAgentTask(task, agentName)) {
-    return res.status(400).json({ error: 'invalid task payload' });
-  }
-  if (runtimeProfile !== undefined && runtimeProfile !== null && !normalizeRuntimeProfile(runtimeProfile)) {
-    return res.status(400).json({ error: 'invalid runtimeProfile payload' });
-  }
   const persistenceSnapshot = snapshotAgentPersistenceState(agentName);
   if (role !== undefined) agent.role = role;
   if (identity !== undefined) agent.identity = identity;
@@ -7775,40 +5403,11 @@ app.patch('/api/agents/:name', requireAgentToken(_tokenFromName), (req, res) => 
   if (manualDown !== undefined) {
     syncAgentMachine(agentName, { manualDown: manualDown === true });
   }
-  if (agentModelVersion !== undefined) {
-    agent.agentModelVersion = normalizeAgentModelVersion(agentModelVersion) || null;
-  }
-  if (layoutVersion !== undefined) {
-    agent.layoutVersion = normalizeLayoutVersion(layoutVersion) || null;
-  }
-  if (agentId !== undefined) {
-    agent.agentId = normalizeAgentId(agentId) || null;
-  }
-  if (homeDir !== undefined) {
-    agent.homeDir = normalizeWorkspacePath(homeDir) || null;
-  }
   if (workdir !== undefined) {
     agent.workdir = normalizeWorkspacePath(workdir) || null;
   }
-  if (stateDir !== undefined) {
-    agent.stateDir = normalizeWorkspacePath(stateDir) || null;
-  }
-  if (subconsciousEnabled !== undefined) {
-    agent.subconsciousEnabled = subconsciousEnabled === true
-      ? true
-      : (subconsciousEnabled === false ? false : null);
-  }
-  if (managedProjects !== undefined) {
-    agent.managedProjects = normalizeManagedProjects(managedProjects);
-  }
   if (human !== undefined) {
     agent.human = mergeHumanMeta(agent.human, human);
-  }
-  if (task !== undefined) {
-    agent.task = normalizeAgentTask(task, agentName);
-  }
-  if (runtimeProfile !== undefined) {
-    agent.runtimeProfile = mergeRuntimeProfileApiKeys(normalizeRuntimeProfile(runtimeProfile), normalizeRuntimeProfile(agent.runtimeProfile));
   }
   if (environment !== undefined && VALID_ENVIRONMENTS.has(environment)) {
     agent.environment = environment;
@@ -7819,7 +5418,6 @@ app.patch('/api/agents/:name', requireAgentToken(_tokenFromName), (req, res) => 
   if (!saveAgentsOrRollback(agentName, persistenceSnapshot)) {
     return res.status(503).json({ error: 'agents persistence failed' });
   }
-  writeThruAgentHome(agentName);
   if (!wasOnline && agent.online === true) {
     notifyAgentCatchup(agentName, 'agent-online-patch').catch((e) => {
       console.error(`catchup notify failed for ${agentName}:`, e.message);
@@ -7892,41 +5490,6 @@ app.post('/api/agents/:name/undelete', requireBearer, (req, res) => {
   res.json({ ok: true, undeleted: true, name: agentName });
 });
 
-app.post('/api/agents/:name/supervisor', requireBearer, (req, res) => {
-  if (!isLocalRequest(req)) return res.status(403).json({ error: 'local-only endpoint' });
-  const agentName = normalizeAgentName(req.params.name);
-  if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
-  const agent = agents[agentName];
-  if (!isAgentRecord(agent)) return res.status(404).json({ error: 'agent not found' });
-  const supervisorName = `supervisor-${agentName}`;
-  if (agents[supervisorName] && isAgentRecord(agents[supervisorName])) {
-    return res.json({ ok: true, alreadyExists: true, supervisor: supervisorName });
-  }
-  try {
-    provisionSupervisorAgent(agentName);
-  } catch (e) {
-    console.error(`[supervisor-provision] failed for ${agentName}:`, e.message);
-    return res.status(500).json({ error: 'provisioning failed', detail: e.message });
-  }
-  const record = buildSupervisorAgentRecord(supervisorName, agentName);
-  agents[supervisorName] = record;
-  saveAgents();
-  try { supervisorLifecycleManager.sweepAll(); } catch (_) { /* best-effort */ }
-  auditLog(req, { agent: agentName, summary: { action: 'provision-supervisor', supervisor: supervisorName } });
-  console.log(`[supervisor-provision] provisioned ${supervisorName} for ${agentName}`);
-  res.json({ ok: true, supervisor: supervisorName });
-});
-
-app.get('/api/agents/:name/launch-env', requireBearer, (req, res) => {
-  if (!isLocalRequest(req)) return res.status(403).json({ error: 'local-only endpoint' });
-  const agentName = normalizeAgentName(req.params.name);
-  if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
-  const agent = agents[agentName];
-  if (!isAgentRecord(agent)) return res.status(404).json({ error: 'agent not found' });
-  const rp = normalizeRuntimeProfile(agent.runtimeProfile);
-  res.json({ runtimeProfile: rp || null });
-});
-
 app.post('/api/agents/:name/start', requireBearer, (req, res) => {
   if (!isLocalRequest(req)) return res.status(403).json({ error: 'local-only endpoint' });
   const agentName = normalizeAgentName(req.params.name);
@@ -7940,27 +5503,23 @@ app.post('/api/agents/:name/start', requireBearer, (req, res) => {
     return res.status(400).json({ error: `agent has no valid framework (type='${agent.type || 'null'}'). Update agent type to claude or codex first.` });
   }
   const agentchatBin = path.join(REPO_ROOT, 'bin', 'agentchat');
-  const launchEnv = { ...process.env };
-  const rp = agent.runtimeProfile?.primary;
-  if (rp?.apiBaseUrl) launchEnv.ANTHROPIC_BASE_URL = rp.apiBaseUrl;
-  if (rp?.apiKey) launchEnv.ANTHROPIC_API_KEY = rp.apiKey;
-  if (rp?.model) launchEnv.AGENTCHAT_LAUNCH_MODEL = rp.model;
-  if (rp?.extraArgs) launchEnv.AGENTCHAT_LAUNCH_EXTRA_ARGS = rp.extraArgs;
   try {
-    const child = spawn(agentchatBin, ['up-v1', agentName, framework], {
+    const child = spawn(agentchatBin, ['up', agentName, framework], {
       cwd: REPO_ROOT,
-      env: launchEnv,
+      env: process.env,
       stdio: 'ignore',
       detached: true,
     });
     child.unref();
-    agent.tmux = `${agentName}:0.0`;
     agent.lastSeen = Date.now();
     agent.offlineReason = null;
-    transitionAgent(agentName, 'api_register_with_tmux');
+    if (!usesHostTransport(agent)) {
+      agent.tmux = `${agentName}:0.0`;
+      transitionAgent(agentName, 'api_register_with_tmux');
+    }
     saveAgents();
     auditLog(req, { agent: agentName, summary: { action: 'start', framework, pid: child.pid } });
-    console.log(`[start] launched agentchat up-v1 ${agentName} ${framework} (pid=${child.pid})`);
+    console.log(`[start] launched agentchat up ${agentName} ${framework} (pid=${child.pid})`);
     res.json({ ok: true, name: agentName, framework, pid: child.pid });
   } catch (e) {
     console.error(`[start] failed to launch ${agentName}:`, e.message);
@@ -8037,7 +5596,7 @@ app.post('/api/agents/:name/heartbeat', requireAgentToken(_tokenFromName), (req,
   const wasOnline = agent.online === true;
   const wasManualDown = agent.manualDown === true;
   if (server && normalizeServer(agent.server) !== server) agent.server = server;
-  if (!wasManualDown && (!agent.tmux || !String(agent.tmux).trim())) agent.tmux = tmux;
+  if (!wasManualDown && !usesHostTransport(agent) && (!agent.tmux || !String(agent.tmux).trim())) agent.tmux = tmux;
   if (normalizedWorkspacePath && !normalizeWorkspacePath(agent.workdir)) agent.workdir = normalizedWorkspacePath;
   if (!wasManualDown && (agent.offlineReason === 'mcp-missing:auto' || agent.offlineReason === 'inactive')) {
     agent.offlineReason = null;
@@ -8045,7 +5604,7 @@ app.post('/api/agents/:name/heartbeat', requireAgentToken(_tokenFromName), (req,
   agent.lastSeen = now;
   syncAgentMachine(agentName, {
     heartbeatPresent: true,
-    tmuxPresent: !wasManualDown,
+    tmuxPresent: !wasManualDown && !usesHostTransport(agent),
     mcpPresent: true,
   });
 
@@ -8077,7 +5636,6 @@ app.post('/api/agents/:name/heartbeat', requireAgentToken(_tokenFromName), (req,
     return res.status(503).json({ error: 'agent runtime persistence failed' });
   }
 
-  writeThruAgentHome(agentName);
   if (!wasOnline && !wasManualDown && agent.online === true) {
     notifyAgentCatchup(agentName, 'mcp-heartbeat-restored').catch((e) => {
       console.error(`catchup notify failed for ${agentName}:`, e.message);
@@ -8107,6 +5665,76 @@ app.post('/api/agents/:name/heartbeat', requireAgentToken(_tokenFromName), (req,
       observation: serializeRuntimeObservation(runtime),
     },
   });
+});
+
+// Liveness + turn state from a per-agent app-server host (scripts/agent-host.js).
+// Replaces tmux presence and pane-derived activity for agents with transport 'codex-app-server'.
+app.post('/api/agents/:name/host-heartbeat', requireAgentToken(_tokenFromName), (req, res) => {
+  const agentName = normalizeAgentName(req.params.name);
+  if (!agentName) return res.status(400).json({ error: 'invalid agent name' });
+  const transport = normalizeAgentTransport(req.body?.transport);
+  if (transport !== HOST_TRANSPORT) return res.status(400).json({ error: `transport must be ${HOST_TRANSPORT}` });
+  const agent = agents[agentName];
+  if (!isAgentRecord(agent)) return res.status(404).json({ error: 'agent not registered' });
+  if (!usesHostTransport(agent)) {
+    return res.status(409).json({ error: 'transport mismatch', transport: agent.transport || 'tmux' });
+  }
+
+  const now = Date.now();
+  const server = normalizeServer(req.body?.server)
+    || normalizeServer(agent.server)
+    || (isLocalRequest(req) ? 'local' : null);
+  const hostPid = Number(req.body?.pid);
+  const state = ['idle', 'running', 'starting'].includes(req.body?.state) ? req.body.state : null;
+  const sinceRaw = Number(req.body?.since);
+  const since = Number.isFinite(sinceRaw) && sinceRaw > 0 && sinceRaw <= now ? sinceRaw : now;
+  const sinceSec = Math.max(0, Math.floor((now - since) / 1000));
+
+  const agentSnapshot = snapshotAgentPersistenceState(agentName);
+  const runtimeSnapshot = snapshotAgentRuntimeState(agentName);
+  const wasOnline = agent.online === true;
+  if (server && normalizeServer(agent.server) !== server) agent.server = server;
+  if (Number.isSafeInteger(hostPid) && hostPid > 0) agent.hostPid = hostPid;
+  if (agent.manualDown !== true) {
+    agent.lastSeen = now;
+    if (agent.offlineReason !== null) agent.offlineReason = null;
+    syncAgentMachine(agentName, { runtimeAttached: true });
+  }
+
+  const runtime = ensureAgentRuntimeRecord(agentName);
+  if (!runtime) {
+    restoreAgentPersistenceState(agentName, agentSnapshot);
+    return res.status(500).json({ error: 'runtime update failed' });
+  }
+  runtime.hostHeartbeatAt = now;
+  setRuntimeActivityFields(runtime, {
+    activeNow: state === 'running' ? true : (state === 'idle' ? false : null),
+    activeDurationSec: state === 'running' ? sinceSec : 0,
+    idleDurationSec: state === 'idle' ? sinceSec : 0,
+  });
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'workspacePath')) {
+    setRuntimeWorkspacePath(runtime, { workspacePath: req.body.workspacePath });
+  }
+  setRuntimeObservation(runtime, { observerSource: 'host-heartbeat', observerServer: server, observedAt: now });
+  runtime.lastSeen = now;
+  runtime.updatedAt = now;
+
+  if (!saveAgentsOrRollback(agentName, agentSnapshot)) {
+    restoreAgentRuntimeState(agentName, runtimeSnapshot);
+    return res.status(503).json({ error: 'agents persistence failed' });
+  }
+  if (!saveAgentRuntime(true)) {
+    restoreAgentPersistenceState(agentName, agentSnapshot);
+    restoreAgentRuntimeState(agentName, runtimeSnapshot);
+    saveAgents(true);
+    return res.status(503).json({ error: 'agent runtime persistence failed' });
+  }
+  if (!wasOnline && agent.online === true) {
+    notifyAgentCatchup(agentName, 'host-heartbeat-restored').catch((e) => {
+      console.error(`catchup notify failed for ${agentName}:`, e.message);
+    });
+  }
+  res.json({ ok: true, agent: serializeAgent(agent) });
 });
 
 app.post('/api/agents/:name/runtime', requireAgentToken(_tokenFromName), (req, res) => {
@@ -8259,1093 +5887,6 @@ app.post('/api/runtime/push-delivered', (req, res) => {
   res.json({ ok: true, agent: agentName });
 });
 
-app.post('/api/subconscious/events', (req, res) => {
-  const authz = authorizeSubconsciousEventIngest(req);
-  if (!authz.ok) {
-    return res.status(authz.status).json({
-      error: authz.error,
-      ingestBoundary: authz.mode,
-    });
-  }
-  const body = req.body || {};
-  const event = buildSubconsciousEvent({
-    ...body,
-    hookEventName: body.hookEventName ?? body.hook_event_name,
-    sessionId: body.sessionId ?? body.session_id,
-    transcriptPath: body.transcriptPath ?? body.transcript_path,
-    toolName: body.toolName ?? body.tool_name,
-    promptPreview: body.promptPreview ?? body.prompt_preview,
-    lettaAgentId: body.lettaAgentId ?? body.letta_agent_id,
-    lettaStateFile: body.lettaStateFile ?? body.letta_state_file,
-    guidancePresent: body.guidancePresent ?? body.guidance_present,
-    guidanceConfigured: body.guidanceConfigured ?? body.guidance_configured,
-    guidanceInjected: body.guidanceInjected ?? body.guidance_injected,
-    guidanceSource: body.guidanceSource ?? body.guidance_source,
-    guidancePreview: body.guidancePreview ?? body.guidance_preview,
-    runtimeInvoked: body.runtimeInvoked ?? body.runtime_invoked,
-    runtimeProvider: body.runtimeProvider ?? body.runtime_provider,
-    runtimeModel: body.runtimeModel ?? body.runtime_model,
-    runtimeLatencyMs: body.runtimeLatencyMs ?? body.runtime_latency_ms,
-    runtimeError: body.runtimeError ?? body.runtime_error,
-    upstreamUserPromptAttempted: body.upstreamUserPromptAttempted ?? body.upstream_user_prompt_attempted,
-    upstreamUserPromptStatus: body.upstreamUserPromptStatus ?? body.upstream_user_prompt_status,
-    upstreamUserPromptBlockedReason: body.upstreamUserPromptBlockedReason ?? body.upstream_user_prompt_blocked_reason,
-    upstreamUserPromptMessageSent: body.upstreamUserPromptMessageSent ?? body.upstream_user_prompt_message_sent,
-    upstreamUserPromptConversationId: body.upstreamUserPromptConversationId ?? body.upstream_user_prompt_conversation_id,
-    upstreamUserPromptTranscriptPath: body.upstreamUserPromptTranscriptPath ?? body.upstream_user_prompt_transcript_path,
-    upstreamUserPromptSyncStateFile: body.upstreamUserPromptSyncStateFile ?? body.upstream_user_prompt_sync_state_file,
-    upstreamUserPromptScriptPath: body.upstreamUserPromptScriptPath ?? body.upstream_user_prompt_script_path,
-    upstreamUserPromptTranscriptLineCount: body.upstreamUserPromptTranscriptLineCount ?? body.upstream_user_prompt_transcript_line_count,
-    upstreamUserPromptLastProcessedIndexBefore: body.upstreamUserPromptLastProcessedIndexBefore ?? body.upstream_user_prompt_last_processed_index_before,
-    upstreamUserPromptLastProcessedIndexAfter: body.upstreamUserPromptLastProcessedIndexAfter ?? body.upstream_user_prompt_last_processed_index_after,
-    upstreamPreToolAttempted: body.upstreamPreToolAttempted ?? body.upstream_pre_tool_attempted,
-    upstreamPreToolStatus: body.upstreamPreToolStatus ?? body.upstream_pre_tool_status,
-    upstreamPreToolBlockedReason: body.upstreamPreToolBlockedReason ?? body.upstream_pre_tool_blocked_reason,
-    upstreamPreToolInjected: body.upstreamPreToolInjected ?? body.upstream_pre_tool_injected,
-    upstreamPreToolConversationId: body.upstreamPreToolConversationId ?? body.upstream_pre_tool_conversation_id,
-    upstreamPreToolSyncStateFile: body.upstreamPreToolSyncStateFile ?? body.upstream_pre_tool_sync_state_file,
-    upstreamPreToolScriptPath: body.upstreamPreToolScriptPath ?? body.upstream_pre_tool_script_path,
-    upstreamPreToolNewMessageCount: body.upstreamPreToolNewMessageCount ?? body.upstream_pre_tool_new_message_count,
-    upstreamPreToolChangedBlockCount: body.upstreamPreToolChangedBlockCount ?? body.upstream_pre_tool_changed_block_count,
-    upstreamPreToolLastSeenMessageIdBefore: body.upstreamPreToolLastSeenMessageIdBefore ?? body.upstream_pre_tool_last_seen_message_id_before,
-    upstreamPreToolLastSeenMessageIdAfter: body.upstreamPreToolLastSeenMessageIdAfter ?? body.upstream_pre_tool_last_seen_message_id_after,
-    upstreamPreToolBlockLabelCount: body.upstreamPreToolBlockLabelCount ?? body.upstream_pre_tool_block_label_count,
-    upstreamStopAttempted: body.upstreamStopAttempted ?? body.upstream_stop_attempted,
-    upstreamStopStatus: body.upstreamStopStatus ?? body.upstream_stop_status,
-    upstreamStopBlockedReason: body.upstreamStopBlockedReason ?? body.upstream_stop_blocked_reason,
-    upstreamStopMessageSent: body.upstreamStopMessageSent ?? body.upstream_stop_message_sent,
-    upstreamStopConversationId: body.upstreamStopConversationId ?? body.upstream_stop_conversation_id,
-    upstreamStopTranscriptPath: body.upstreamStopTranscriptPath ?? body.upstream_stop_transcript_path,
-    upstreamStopSyncStateFile: body.upstreamStopSyncStateFile ?? body.upstream_stop_sync_state_file,
-    upstreamStopScriptPath: body.upstreamStopScriptPath ?? body.upstream_stop_script_path,
-    upstreamStopTranscriptMessageCount: body.upstreamStopTranscriptMessageCount ?? body.upstream_stop_transcript_message_count,
-    upstreamStopNewMessageCount: body.upstreamStopNewMessageCount ?? body.upstream_stop_new_message_count,
-  });
-  if (!event) return res.status(400).json({ error: 'agent required' });
-  appendSubconsciousEvent(event);
-  const state = resolveSubconsciousState(event.agent);
-  const at = new Date(event.ts || Date.now()).toISOString();
-  const conversation = state
-    ? syncSubconsciousConversationState(state, event, {
-        at,
-        hook: event.hook || event.hookEventName,
-        toolName: event.toolName,
-        runtimeInvoked: event.runtimeInvoked === true,
-        runtimeProvider: event.runtimeProvider,
-        runtimeModel: event.runtimeModel,
-      })
-    : null;
-  if (state && conversation) applyConversationSnapshotToContract(state, conversation);
-  return res.json({
-    ok: true,
-    ingestBoundary: authz.mode,
-    event,
-    conversation,
-  });
-});
-
-app.get('/api/subconscious/detail/:name', (req, res) => {
-  const agent = normalizeLooseAgentName(req.params.name);
-  if (!agent) return res.status(400).json({ error: 'invalid agent name' });
-  const state = resolveSubconsciousState(agent);
-  if (!state) return res.status(404).json({ error: 'agent not found' });
-  const wantsDebug = normalizeBoolean(req.query?.debug) === true || normalizeBoolean(req.query?.privileged) === true;
-  if (wantsDebug && !canAccessPrivilegedSubconsciousDetail(req)) {
-    return res.status(403).json({ error: 'privileged debug access required' });
-  }
-  return res.json(wantsDebug ? state.contract : buildOperationalSubconsciousContract(state.contract));
-});
-
-app.post('/api/subconscious/upstream/bootstrap/:name', async (req, res) => {
-  const agent = normalizeLooseAgentName(req.params.name);
-  if (!agent) return res.status(400).json({ error: 'invalid agent name' });
-  const state = resolveSubconsciousState(agent);
-  if (!state) return res.status(404).json({ error: 'agent not found' });
-
-  const now = new Date().toISOString();
-  const existingUpstream = (state.letta?.upstream && typeof state.letta.upstream === 'object') ? state.letta.upstream : {};
-  const existingRuntimeUpstream = (state.runtimeMeta?.upstream && typeof state.runtimeMeta.upstream === 'object')
-    ? state.runtimeMeta.upstream
-    : {};
-  const requestedAgentId = normalizeOptionalText(req.body?.lettaAgentId, 256);
-  const configuredAgentId = normalizeOptionalText(process.env.LETTA_AGENT_ID, 256);
-  const result = await bootstrapUpstreamClaudeSubconsciousAgent({
-    stateDir: state.stateDir,
-    workdir: state.agent.workdir || '',
-    apiKey: normalizeOptionalText(process.env.LETTA_API_KEY, 4096),
-    lettaBaseUrl: normalizeOptionalText(process.env.LETTA_BASE_URL, 2048),
-    lettaAgentId: requestedAgentId
-      || configuredAgentId
-      || normalizeOptionalText(existingUpstream.agentId, 256),
-    lettaModel: normalizeOptionalText(process.env.LETTA_MODEL, 256),
-    lettaContextWindow: normalizeOptionalText(process.env.LETTA_CONTEXT_WINDOW, 64),
-  });
-  const directReuse = mergeUpstreamDirectReuse(existingRuntimeUpstream.directReuse);
-  const persistedRuntimeUpstream = buildPersistedUpstreamState(existingRuntimeUpstream);
-  const persistedUpstream = buildPersistedUpstreamState(existingUpstream);
-  const nextRuntimeMeta = {
-    ...(state.runtimeMeta && typeof state.runtimeMeta === 'object' ? state.runtimeMeta : {}),
-    upstream: {
-      ...persistedRuntimeUpstream,
-      available: result.paths?.available === true,
-      root: result.paths?.root || null,
-      promptFile: result.paths?.promptFile || null,
-      scripts: result.paths?.scripts || null,
-      durableHome: result.paths?.durableHome || null,
-      durableStateDir: result.paths?.durableStateDir || null,
-      conversationsFile: result.paths?.conversationsFile || null,
-      configPath: result.paths?.configPath || null,
-      directReuse,
-      bootstrapStatus: result.ok ? 'configured' : 'blocked',
-      blocker: result.blocker || null,
-      agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-      importedAt: normalizeOptionalText(result.config?.importedAt, 128) || null,
-      model: normalizeOptionalText(result.config?.model, 256) || null,
-      agentName: normalizeOptionalText(result.agent?.name, 256) || null,
-      blockCount: Array.isArray(result.agent?.blocks) ? result.agent.blocks.length : 0,
-    },
-    updatedAt: now,
-  };
-  const nextLetta = {
-    ...(state.letta && typeof state.letta === 'object' ? state.letta : {}),
-    upstream: {
-      ...persistedUpstream,
-      bootstrapStatus: result.ok ? 'configured' : 'blocked',
-      blocker: result.blocker || null,
-      agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-      importedAt: normalizeOptionalText(result.config?.importedAt, 128) || null,
-      model: normalizeOptionalText(result.config?.model, 256) || null,
-      agentName: normalizeOptionalText(result.agent?.name, 256) || null,
-      blockCount: Array.isArray(result.agent?.blocks) ? result.agent.blocks.length : 0,
-      lettaBaseUrl: result.lettaBaseUrl || normalizeOptionalText(process.env.LETTA_BASE_URL, 2048) || 'https://api.letta.com',
-      configPath: result.paths?.configPath || null,
-      conversationsFile: result.paths?.conversationsFile || null,
-      promptFile: result.paths?.promptFile || null,
-    },
-    updatedAt: now,
-  };
-  safeWriteJsonFile(state.runtimeMetaPath, nextRuntimeMeta);
-  safeWriteJsonFile(state.lettaPath, nextLetta);
-  const refreshed = resolveSubconsciousState(agent);
-  return res.json({
-    ok: result.ok,
-    blocked: result.blocked === true,
-    blocker: result.blocker || null,
-    logs: Array.isArray(result.logs) ? result.logs.slice(-20) : [],
-    upstream: refreshed?.contract?.upstream || buildSubconsciousUpstreamContract(state.stateDir, state.agent.workdir || null, nextRuntimeMeta, nextLetta, state.conversationState),
-  });
-});
-
-app.post('/api/subconscious/upstream/session-start/:name', async (req, res) => {
-  const agent = normalizeLooseAgentName(req.params.name);
-  if (!agent) return res.status(400).json({ error: 'invalid agent name' });
-  const state = resolveSubconsciousState(agent);
-  if (!state) return res.status(404).json({ error: 'agent not found' });
-
-  try {
-    const payload = req.body || {};
-    const sessionId = normalizeOptionalText(payload.sessionId || payload.session_id, 200);
-    if (!sessionId) return res.status(400).json({ error: 'sessionId required' });
-
-    const now = new Date().toISOString();
-    const existingUpstream = (state.letta?.upstream && typeof state.letta.upstream === 'object') ? state.letta.upstream : {};
-    const existingRuntimeUpstream = (state.runtimeMeta?.upstream && typeof state.runtimeMeta.upstream === 'object')
-      ? state.runtimeMeta.upstream
-      : {};
-    const requestedAgentId = normalizeOptionalText(payload.lettaAgentId, 256);
-    const configuredAgentId = normalizeOptionalText(process.env.LETTA_AGENT_ID, 256);
-    const result = await startUpstreamClaudeSubconsciousSession({
-      stateDir: state.stateDir,
-      workdir: state.agent.workdir || '',
-      cwd: normalizeWorkspacePath(payload.cwd) || state.agent.workdir || '',
-      apiKey: normalizeOptionalText(process.env.LETTA_API_KEY, 4096),
-      lettaBaseUrl: normalizeOptionalText(process.env.LETTA_BASE_URL, 2048),
-      lettaAgentId: requestedAgentId
-        || configuredAgentId
-        || normalizeOptionalText(existingUpstream.agentId, 256),
-      lettaModel: normalizeOptionalText(process.env.LETTA_MODEL, 256),
-      lettaContextWindow: normalizeOptionalText(process.env.LETTA_CONTEXT_WINDOW, 64),
-      sessionId,
-      sendSessionStartMessage: normalizeBoolean(payload.sendMessage) !== false,
-    });
-    const directReuse = mergeUpstreamDirectReuse(existingRuntimeUpstream.directReuse);
-    const persistedRuntimeUpstream = buildPersistedUpstreamState(existingRuntimeUpstream);
-    const persistedUpstream = buildPersistedUpstreamState(existingUpstream);
-    const sendMessageRequested = normalizeBoolean(payload.sendMessage) !== false;
-    const sessionEstablished = Boolean((result.sessionId || sessionId) && result.conversationId);
-    const notifyBlockedReason = sendMessageRequested && result.blocker ? result.blocker : null;
-    const notifyRecord = {
-      attempted: sendMessageRequested,
-      status: result.messageSent === true
-        ? 'sent'
-        : (sendMessageRequested
-          ? (notifyBlockedReason ? 'blocked' : 'attempted')
-          : 'not-attempted'),
-      blockedReason: notifyBlockedReason,
-      messageSent: result.messageSent === true,
-      attemptedAt: sendMessageRequested ? now : null,
-      messageSentAt: result.messageSent === true ? now : null,
-      requiredDecision: notifyBlockedReason
-        ? deriveUpstreamNotifyDecision(
-          notifyBlockedReason,
-          result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-          normalizeOptionalText(result.agent?.llm_config?.handle, 256)
-            || normalizeOptionalText(result.agent?.llm_config?.model, 256)
-            || normalizeOptionalText(existingUpstream.model, 256)
-            || normalizeOptionalText(existingRuntimeUpstream.model, 256)
-        )
-        : null,
-    };
-    const sessionRecord = {
-      established: sessionEstablished,
-      status: sessionEstablished ? 'started' : (result.blocked === true ? 'blocked' : 'not-run'),
-      blocker: sessionEstablished ? null : (result.blocker || null),
-      checkedAt: now,
-      sessionId: result.sessionId || sessionId,
-      conversationId: result.conversationId || null,
-      conversationStatus: result.conversationStatus || null,
-      sessionStateFile: result.sessionStateFile || null,
-      sessionStartedAt: normalizeOptionalText(result.sessionState?.startedAt, 128) || now,
-      messageSent: result.messageSent === true,
-      messageSentAt: result.messageSent === true ? now : null,
-      cwd: normalizeWorkspacePath(result.cwd) || state.agent.workdir || null,
-      notify: notifyRecord,
-    };
-    const persistedSessionRecord = buildPersistedUpstreamRecord('session', sessionRecord);
-    const nextRuntimeMeta = {
-      ...(state.runtimeMeta && typeof state.runtimeMeta === 'object' ? state.runtimeMeta : {}),
-      upstream: {
-        ...persistedRuntimeUpstream,
-        available: result.paths?.available === true,
-        root: result.paths?.root || null,
-        promptFile: result.paths?.promptFile || null,
-        scripts: result.paths?.scripts || null,
-        durableHome: result.paths?.durableHome || null,
-        durableStateDir: result.paths?.durableStateDir || null,
-        conversationsFile: result.paths?.conversationsFile || null,
-        configPath: result.paths?.configPath || null,
-        directReuse,
-        bootstrapStatus: 'configured',
-        blocker: null,
-        agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-        agentName: normalizeOptionalText(result.agent?.name, 256) || normalizeOptionalText(existingUpstream.agentName, 256) || null,
-        blockCount: Array.isArray(result.agent?.blocks) ? result.agent.blocks.length : normalizeNonNegativeInt(existingRuntimeUpstream.blockCount, 0),
-        session: persistedSessionRecord,
-      },
-      updatedAt: now,
-    };
-    const nextLetta = {
-      ...(state.letta && typeof state.letta === 'object' ? state.letta : {}),
-      upstream: {
-        ...persistedUpstream,
-        bootstrapStatus: 'configured',
-        blocker: null,
-        agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-        agentName: normalizeOptionalText(result.agent?.name, 256) || normalizeOptionalText(existingUpstream.agentName, 256) || null,
-        blockCount: Array.isArray(result.agent?.blocks) ? result.agent.blocks.length : normalizeNonNegativeInt(existingUpstream.blockCount, 0),
-        lettaBaseUrl: result.lettaBaseUrl || normalizeOptionalText(process.env.LETTA_BASE_URL, 2048) || 'https://api.letta.com',
-        configPath: result.paths?.configPath || null,
-        conversationsFile: result.paths?.conversationsFile || null,
-        promptFile: result.paths?.promptFile || null,
-        session: persistedSessionRecord,
-      },
-      updatedAt: now,
-    };
-    safeWriteJsonFile(state.runtimeMetaPath, nextRuntimeMeta);
-    safeWriteJsonFile(state.lettaPath, nextLetta);
-    const upstreamResponse = {
-      bootstrap: {
-        supported: result.paths?.available === true,
-        status: 'configured',
-        blockedReason: null,
-        checkedAt: now,
-        apiKeyConfigured: Boolean(normalizeOptionalText(process.env.LETTA_API_KEY, 4096)),
-        lettaBaseUrl: result.lettaBaseUrl || normalizeOptionalText(process.env.LETTA_BASE_URL, 2048) || 'https://api.letta.com',
-        agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-        importedAt: normalizeOptionalText(existingUpstream.importedAt, 128) || null,
-        model: normalizeOptionalText(process.env.LETTA_MODEL, 256)
-          || normalizeOptionalText(existingUpstream.model, 256)
-          || normalizeOptionalText(existingRuntimeUpstream.model, 256)
-          || null,
-        agentName: normalizeOptionalText(result.agent?.name, 256)
-          || normalizeOptionalText(existingUpstream.agentName, 256)
-          || null,
-        blockCount: Array.isArray(result.agent?.blocks)
-          ? result.agent.blocks.length
-          : normalizeNonNegativeInt(existingUpstream.blockCount, 0),
-        workdir: state.agent.workdir || null,
-      },
-      session: sessionRecord,
-    };
-    return res.json({
-      ok: sessionEstablished,
-      blocked: !sessionEstablished && result.blocked === true,
-      blocker: sessionEstablished ? null : (result.blocker || null),
-      logs: Array.isArray(result.logs) ? result.logs.slice(-20) : [],
-      session: sessionRecord,
-      upstream: upstreamResponse,
-    });
-  } catch (err) {
-    return res.status(502).json({ ok: false, blocked: true, blocker: err?.message || String(err) });
-  }
-});
-
-app.post('/api/subconscious/upstream/user-prompt/:name', async (req, res) => {
-  const agent = normalizeLooseAgentName(req.params.name);
-  if (!agent) return res.status(400).json({ error: 'invalid agent name' });
-  const state = resolveSubconsciousState(agent);
-  if (!state) return res.status(404).json({ error: 'agent not found' });
-
-  try {
-    const payload = req.body || {};
-    const sessionId = normalizeOptionalText(payload.sessionId || payload.session_id, 200);
-    const prompt = normalizeOptionalText(payload.prompt, 8000);
-    const transcriptPath = normalizeWorkspacePath(payload.transcriptPath || payload.transcript_path);
-    if (!sessionId) return res.status(400).json({ error: 'sessionId required' });
-    if (!prompt) return res.status(400).json({ error: 'prompt required' });
-
-    const now = new Date().toISOString();
-    const existingUpstream = (state.letta?.upstream && typeof state.letta.upstream === 'object') ? state.letta.upstream : {};
-    const existingRuntimeUpstream = (state.runtimeMeta?.upstream && typeof state.runtimeMeta.upstream === 'object')
-      ? state.runtimeMeta.upstream
-      : {};
-    const existingUpstreamUserPrompt = (existingUpstream.userPrompt && typeof existingUpstream.userPrompt === 'object')
-      ? existingUpstream.userPrompt
-      : {};
-    const existingRuntimeUpstreamUserPrompt = (existingRuntimeUpstream.userPrompt && typeof existingRuntimeUpstream.userPrompt === 'object')
-      ? existingRuntimeUpstream.userPrompt
-      : {};
-    const persistedRuntimeUpstream = buildPersistedUpstreamState(existingRuntimeUpstream);
-    const persistedUpstream = buildPersistedUpstreamState(existingUpstream);
-    const requestedAgentId = normalizeOptionalText(payload.lettaAgentId, 256);
-    const configuredAgentId = normalizeOptionalText(process.env.LETTA_AGENT_ID, 256);
-    const result = await syncUpstreamClaudeSubconsciousUserPrompt({
-      stateDir: state.stateDir,
-      workdir: state.agent.workdir || '',
-      cwd: normalizeWorkspacePath(payload.cwd) || state.agent.workdir || '',
-      transcriptPath,
-      prompt,
-      apiKey: normalizeOptionalText(process.env.LETTA_API_KEY, 4096),
-      lettaBaseUrl: normalizeOptionalText(process.env.LETTA_BASE_URL, 2048),
-      lettaAgentId: requestedAgentId
-        || configuredAgentId
-        || normalizeOptionalText(existingUpstream.agentId, 256),
-      lettaModel: normalizeOptionalText(process.env.LETTA_MODEL, 256),
-      lettaContextWindow: normalizeOptionalText(process.env.LETTA_CONTEXT_WINDOW, 64),
-      sessionId,
-    });
-    const userPromptRecord = {
-      attempted: result.sendAttempted === true,
-      status: normalizeOptionalText(result.sendStatus, 64)
-        || (result.messageSent === true ? 'sent' : (result.blocked === true ? 'blocked' : 'not-run')),
-      blockedReason: result.blocker || null,
-      checkedAt: now,
-      attemptedAt: result.sendAttempted === true ? now : null,
-      messageSent: result.messageSent === true,
-      messageSentAt: result.messageSent === true ? now : null,
-      sessionId: result.sessionId || sessionId,
-      conversationId: result.conversationId || null,
-      transcriptPath: transcriptPath || null,
-      transcriptLineCount: normalizeNonNegativeInt(result.transcriptLineCount, 0),
-      syncStateFile: normalizeWorkspacePath(result.syncStateFile) || null,
-      lastProcessedIndexBefore: Number.isFinite(Number(result.lastProcessedIndexBefore))
-        ? Number(result.lastProcessedIndexBefore)
-        : null,
-      lastProcessedIndexAfter: Number.isFinite(Number(result.lastProcessedIndexAfter))
-        ? Number(result.lastProcessedIndexAfter)
-        : null,
-      scriptPath: normalizeWorkspacePath(result.paths?.scripts?.syncMemory) || result.paths?.scripts?.syncMemory || null,
-    };
-    const persistedUserPromptRecord = buildPersistedUpstreamRecord('userPrompt', {
-      ...existingRuntimeUpstreamUserPrompt,
-      ...userPromptRecord,
-    });
-    const nextRuntimeMeta = {
-      ...(state.runtimeMeta && typeof state.runtimeMeta === 'object' ? state.runtimeMeta : {}),
-      upstream: {
-        ...persistedRuntimeUpstream,
-        available: result.paths?.available === true,
-        root: result.paths?.root || null,
-        promptFile: result.paths?.promptFile || null,
-        scripts: result.paths?.scripts || null,
-        durableHome: result.paths?.durableHome || null,
-        durableStateDir: result.paths?.durableStateDir || null,
-        conversationsFile: result.paths?.conversationsFile || null,
-        configPath: result.paths?.configPath || null,
-        directReuse: mergeUpstreamDirectReuse(existingRuntimeUpstream.directReuse),
-        bootstrapStatus: 'configured',
-        blocker: null,
-        agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-        model: normalizeOptionalText(existingUpstream.model, 256)
-          || normalizeOptionalText(existingRuntimeUpstream.model, 256)
-          || null,
-        userPrompt: persistedUserPromptRecord,
-      },
-      updatedAt: now,
-    };
-    const nextLetta = {
-      ...(state.letta && typeof state.letta === 'object' ? state.letta : {}),
-      upstream: {
-        ...persistedUpstream,
-        bootstrapStatus: 'configured',
-        blocker: null,
-        agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-        lettaBaseUrl: result.lettaBaseUrl || normalizeOptionalText(process.env.LETTA_BASE_URL, 2048) || 'https://api.letta.com',
-        userPrompt: buildPersistedUpstreamRecord('userPrompt', {
-          ...existingUpstreamUserPrompt,
-          ...userPromptRecord,
-        }),
-      },
-      updatedAt: now,
-    };
-    safeWriteJsonFile(state.runtimeMetaPath, nextRuntimeMeta);
-    safeWriteJsonFile(state.lettaPath, nextLetta);
-    const refreshed = resolveSubconsciousState(agent);
-    return res.json({
-      ok: result.ok,
-      blocked: result.blocked === true,
-      blocker: result.blocker || null,
-      logs: Array.isArray(result.logs) ? result.logs.slice(-20) : [],
-      userPrompt: userPromptRecord,
-      upstream: refreshed?.contract?.upstream || buildSubconsciousUpstreamContract(state.stateDir, state.agent.workdir || null, nextRuntimeMeta, nextLetta, state.conversationState),
-    });
-  } catch (err) {
-    return res.status(502).json({ ok: false, blocked: true, blocker: err?.message || String(err) });
-  }
-});
-
-app.post('/api/subconscious/upstream/pretool/:name', async (req, res) => {
-  const agent = normalizeLooseAgentName(req.params.name);
-  if (!agent) return res.status(400).json({ error: 'invalid agent name' });
-  const state = resolveSubconsciousState(agent);
-  if (!state) return res.status(404).json({ error: 'agent not found' });
-
-  try {
-    const payload = req.body || {};
-    const sessionId = normalizeOptionalText(payload.sessionId || payload.session_id, 200);
-    const toolName = normalizeOptionalText(payload.toolName || payload.tool_name, 120);
-    if (!sessionId) return res.status(400).json({ error: 'sessionId required' });
-
-    const now = new Date().toISOString();
-    const existingUpstream = (state.letta?.upstream && typeof state.letta.upstream === 'object') ? state.letta.upstream : {};
-    const existingRuntimeUpstream = (state.runtimeMeta?.upstream && typeof state.runtimeMeta.upstream === 'object')
-      ? state.runtimeMeta.upstream
-      : {};
-    const existingUpstreamPreTool = (existingUpstream.preTool && typeof existingUpstream.preTool === 'object')
-      ? existingUpstream.preTool
-      : {};
-    const existingRuntimeUpstreamPreTool = (existingRuntimeUpstream.preTool && typeof existingRuntimeUpstream.preTool === 'object')
-      ? existingRuntimeUpstream.preTool
-      : {};
-    const persistedRuntimeUpstream = buildPersistedUpstreamState(existingRuntimeUpstream);
-    const persistedUpstream = buildPersistedUpstreamState(existingUpstream);
-    const requestedAgentId = normalizeOptionalText(payload.lettaAgentId, 256);
-    const configuredAgentId = normalizeOptionalText(process.env.LETTA_AGENT_ID, 256);
-    const result = await syncUpstreamClaudeSubconsciousPreTool({
-      stateDir: state.stateDir,
-      workdir: state.agent.workdir || '',
-      cwd: normalizeWorkspacePath(payload.cwd) || state.agent.workdir || '',
-      toolName,
-      apiKey: normalizeOptionalText(process.env.LETTA_API_KEY, 4096),
-      lettaBaseUrl: normalizeOptionalText(process.env.LETTA_BASE_URL, 2048),
-      lettaAgentId: requestedAgentId
-        || configuredAgentId
-        || normalizeOptionalText(existingUpstream.agentId, 256),
-      lettaModel: normalizeOptionalText(process.env.LETTA_MODEL, 256),
-      lettaContextWindow: normalizeOptionalText(process.env.LETTA_CONTEXT_WINDOW, 64),
-      sessionId,
-    });
-    const preToolRecord = {
-      attempted: result.sendAttempted === true,
-      status: normalizeOptionalText(result.sendStatus, 64)
-        || (result.injected === true ? 'injected' : (result.blocked === true ? 'blocked' : 'not-run')),
-      blockedReason: result.blocker || null,
-      checkedAt: now,
-      attemptedAt: result.sendAttempted === true ? now : null,
-      injected: result.injected === true,
-      injectedAt: result.injected === true ? now : null,
-      sessionId: result.sessionId || sessionId,
-      conversationId: result.conversationId || null,
-      syncStateFile: normalizeWorkspacePath(result.syncStateFile) || null,
-      newMessageCount: normalizeNonNegativeInt(result.newMessageCount, 0),
-      changedBlockCount: normalizeNonNegativeInt(result.changedBlockCount, 0),
-      lastSeenMessageIdBefore: normalizeOptionalText(result.lastSeenMessageIdBefore, 256) || null,
-      lastSeenMessageIdAfter: normalizeOptionalText(result.lastSeenMessageIdAfter, 256) || null,
-      blockLabelCount: normalizeNonNegativeInt(result.blockLabelCount, 0),
-      scriptPath: normalizeWorkspacePath(result.paths?.scripts?.pretoolSync) || result.paths?.scripts?.pretoolSync || null,
-      toolName: toolName || null,
-    };
-    const persistedPreToolRecord = buildPersistedUpstreamRecord('preTool', {
-      ...existingRuntimeUpstreamPreTool,
-      ...preToolRecord,
-    });
-    const nextRuntimeMeta = {
-      ...(state.runtimeMeta && typeof state.runtimeMeta === 'object' ? state.runtimeMeta : {}),
-      upstream: {
-        ...persistedRuntimeUpstream,
-        available: result.paths?.available === true,
-        root: result.paths?.root || null,
-        promptFile: result.paths?.promptFile || null,
-        scripts: result.paths?.scripts || null,
-        durableHome: result.paths?.durableHome || null,
-        durableStateDir: result.paths?.durableStateDir || null,
-        conversationsFile: result.paths?.conversationsFile || null,
-        configPath: result.paths?.configPath || null,
-        directReuse: mergeUpstreamDirectReuse(existingRuntimeUpstream.directReuse),
-        bootstrapStatus: 'configured',
-        blocker: null,
-        agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-        model: normalizeOptionalText(existingUpstream.model, 256)
-          || normalizeOptionalText(existingRuntimeUpstream.model, 256)
-          || null,
-        preTool: persistedPreToolRecord,
-      },
-      updatedAt: now,
-    };
-    const nextLetta = {
-      ...(state.letta && typeof state.letta === 'object' ? state.letta : {}),
-      upstream: {
-        ...persistedUpstream,
-        bootstrapStatus: 'configured',
-        blocker: null,
-        agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-        lettaBaseUrl: result.lettaBaseUrl || normalizeOptionalText(process.env.LETTA_BASE_URL, 2048) || 'https://api.letta.com',
-        preTool: buildPersistedUpstreamRecord('preTool', {
-          ...existingUpstreamPreTool,
-          ...preToolRecord,
-        }),
-      },
-      updatedAt: now,
-    };
-    safeWriteJsonFile(state.runtimeMetaPath, nextRuntimeMeta);
-    safeWriteJsonFile(state.lettaPath, nextLetta);
-    const refreshed = resolveSubconsciousState(agent);
-    return res.json({
-      ok: result.ok,
-      blocked: result.blocked === true,
-      blocker: result.blocker || null,
-      logs: Array.isArray(result.logs) ? result.logs.slice(-20) : [],
-      preTool: {
-        ...preToolRecord,
-        additionalContext: normalizeOptionalText(result.additionalContext, 12000) || null,
-      },
-      upstream: refreshed?.contract?.upstream || buildSubconsciousUpstreamContract(state.stateDir, state.agent.workdir || null, nextRuntimeMeta, nextLetta, state.conversationState),
-    });
-  } catch (err) {
-    return res.status(502).json({ ok: false, blocked: true, blocker: err?.message || String(err) });
-  }
-});
-
-app.post('/api/subconscious/upstream/stop/:name', async (req, res) => {
-  const agent = normalizeLooseAgentName(req.params.name);
-  if (!agent) return res.status(400).json({ error: 'invalid agent name' });
-  const state = resolveSubconsciousState(agent);
-  if (!state) return res.status(404).json({ error: 'agent not found' });
-
-  try {
-    const payload = req.body || {};
-    const sessionId = normalizeOptionalText(payload.sessionId || payload.session_id, 200);
-    const transcriptPath = normalizeWorkspacePath(payload.transcriptPath || payload.transcript_path);
-    if (!sessionId) return res.status(400).json({ error: 'sessionId required' });
-    if (!transcriptPath) return res.status(400).json({ error: 'transcriptPath required' });
-
-    const now = new Date().toISOString();
-    const existingUpstream = (state.letta?.upstream && typeof state.letta.upstream === 'object') ? state.letta.upstream : {};
-    const existingRuntimeUpstream = (state.runtimeMeta?.upstream && typeof state.runtimeMeta.upstream === 'object')
-      ? state.runtimeMeta.upstream
-      : {};
-    const existingUpstreamStop = (existingUpstream.stop && typeof existingUpstream.stop === 'object') ? existingUpstream.stop : {};
-    const existingRuntimeUpstreamStop = (existingRuntimeUpstream.stop && typeof existingRuntimeUpstream.stop === 'object')
-      ? existingRuntimeUpstream.stop
-      : {};
-    const persistedRuntimeUpstream = buildPersistedUpstreamState(existingRuntimeUpstream);
-    const persistedUpstream = buildPersistedUpstreamState(existingUpstream);
-    const requestedAgentId = normalizeOptionalText(payload.lettaAgentId, 256);
-    const configuredAgentId = normalizeOptionalText(process.env.LETTA_AGENT_ID, 256);
-    const result = await syncUpstreamClaudeSubconsciousStop({
-      stateDir: state.stateDir,
-      workdir: state.agent.workdir || '',
-      cwd: normalizeWorkspacePath(payload.cwd) || state.agent.workdir || '',
-      transcriptPath,
-      apiKey: normalizeOptionalText(process.env.LETTA_API_KEY, 4096),
-      lettaBaseUrl: normalizeOptionalText(process.env.LETTA_BASE_URL, 2048),
-      lettaAgentId: requestedAgentId
-        || configuredAgentId
-        || normalizeOptionalText(existingUpstream.agentId, 256),
-      lettaModel: normalizeOptionalText(process.env.LETTA_MODEL, 256),
-      lettaContextWindow: normalizeOptionalText(process.env.LETTA_CONTEXT_WINDOW, 64),
-      sessionId,
-    });
-    const stopRecord = {
-      attempted: result.sendAttempted === true,
-      status: normalizeOptionalText(result.sendStatus, 64)
-        || (result.messageSent === true ? 'sent' : (result.blocked === true ? 'blocked' : 'not-run')),
-      blockedReason: result.blocker || null,
-      checkedAt: now,
-      attemptedAt: result.sendAttempted === true ? now : null,
-      messageSent: result.messageSent === true,
-      messageSentAt: result.messageSent === true ? now : null,
-      sessionId: result.sessionId || sessionId,
-      conversationId: result.conversationId || null,
-      transcriptPath,
-      transcriptMessageCount: normalizeNonNegativeInt(result.transcriptMessageCount, 0),
-      newMessageCount: normalizeNonNegativeInt(result.newMessageCount, 0),
-      syncStateFile: normalizeWorkspacePath(result.syncStateFile) || null,
-      lastProcessedIndexBefore: Number.isFinite(Number(result.lastProcessedIndexBefore))
-        ? Number(result.lastProcessedIndexBefore)
-        : null,
-      lastProcessedIndexAfter: Number.isFinite(Number(result.lastProcessedIndexAfter))
-        ? Number(result.lastProcessedIndexAfter)
-        : null,
-      scriptPath: normalizeWorkspacePath(result.paths?.scripts?.stopSend) || result.paths?.scripts?.stopSend || null,
-    };
-    const persistedStopRecord = buildPersistedUpstreamRecord('stop', {
-      ...existingRuntimeUpstreamStop,
-      ...stopRecord,
-    });
-    const nextRuntimeMeta = {
-      ...(state.runtimeMeta && typeof state.runtimeMeta === 'object' ? state.runtimeMeta : {}),
-      upstream: {
-        ...persistedRuntimeUpstream,
-        available: result.paths?.available === true,
-        root: result.paths?.root || null,
-        promptFile: result.paths?.promptFile || null,
-        scripts: result.paths?.scripts || null,
-        durableHome: result.paths?.durableHome || null,
-        durableStateDir: result.paths?.durableStateDir || null,
-        conversationsFile: result.paths?.conversationsFile || null,
-        configPath: result.paths?.configPath || null,
-        directReuse: mergeUpstreamDirectReuse(existingRuntimeUpstream.directReuse),
-        bootstrapStatus: 'configured',
-        blocker: null,
-        agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-        model: normalizeOptionalText(existingUpstream.model, 256)
-          || normalizeOptionalText(existingRuntimeUpstream.model, 256)
-          || null,
-        stop: persistedStopRecord,
-      },
-      updatedAt: now,
-    };
-    const nextLetta = {
-      ...(state.letta && typeof state.letta === 'object' ? state.letta : {}),
-      upstream: {
-        ...persistedUpstream,
-        bootstrapStatus: 'configured',
-        blocker: null,
-        agentId: result.agentId || normalizeOptionalText(existingUpstream.agentId, 256) || null,
-        lettaBaseUrl: result.lettaBaseUrl || normalizeOptionalText(process.env.LETTA_BASE_URL, 2048) || 'https://api.letta.com',
-        stop: buildPersistedUpstreamRecord('stop', {
-          ...existingUpstreamStop,
-          ...stopRecord,
-        }),
-      },
-      updatedAt: now,
-    };
-    safeWriteJsonFile(state.runtimeMetaPath, nextRuntimeMeta);
-    safeWriteJsonFile(state.lettaPath, nextLetta);
-    const refreshed = resolveSubconsciousState(agent);
-    return res.json({
-      ok: result.blocked !== true,
-      blocked: result.blocked === true,
-      blocker: result.blocker || null,
-      logs: Array.isArray(result.logs) ? result.logs.slice(-20) : [],
-      stop: stopRecord,
-      upstream: refreshed?.contract?.upstream || buildSubconsciousUpstreamContract(state.stateDir, state.agent.workdir || null, nextRuntimeMeta, nextLetta, state.conversationState),
-    });
-  } catch (err) {
-    return res.status(502).json({ ok: false, blocked: true, blocker: err?.message || String(err) });
-  }
-});
-
-app.post('/api/subconscious/runtime/invoke/:name', async (req, res) => {
-  const agent = normalizeLooseAgentName(req.params.name);
-  if (!agent) return res.status(400).json({ error: 'invalid agent name' });
-  const state = resolveSubconsciousState(agent);
-  if (!state) return res.status(404).json({ error: 'agent not found' });
-
-  const payload = req.body || {};
-  const hook = normalizeOptionalText(payload.hook, 120) || normalizeOptionalText(payload.hookEventName, 120) || null;
-  if (!hook) return res.status(400).json({ error: 'hook required' });
-
-  const promptPayload = {
-    hook,
-    hookEventName: normalizeOptionalText(payload.hookEventName, 120) || hook,
-    sessionId: normalizeOptionalText(payload.sessionId, 200),
-    transcriptPath: normalizeWorkspacePath(payload.transcriptPath),
-    toolName: normalizeOptionalText(payload.toolName, 120),
-    promptPreview: normalizeOptionalText(payload.promptPreview, 320),
-    summary: normalizeOptionalText(payload.summary, 600),
-  };
-  const invokeStartedAt = new Date().toISOString();
-  const conversationBefore = syncSubconsciousConversationState(state, promptPayload, {
-    at: invokeStartedAt,
-    hook,
-    toolName: promptPayload.toolName,
-    runtimeInvoked: false,
-  });
-  if (conversationBefore) applyConversationSnapshotToContract(state, conversationBefore);
-
-  if (!state.runtimeConfig.invocationConfigured) {
-    return res.json({
-      ok: true,
-      invoked: false,
-      guidance: null,
-      guidanceSource: (state.contract.guidance?.configured === true || state.contract.manualGuidance?.configured === true) ? 'manual-state-file' : 'none',
-      disabledReason: state.runtimeConfig.disabledReason,
-      provider: state.runtimeConfig.provider,
-      model: state.runtimeConfig.model,
-      conversation: state.contract.conversation,
-    });
-  }
-
-  if (!state.runtimeConfig.allowedHooks.includes(hook)) {
-    return res.json({
-      ok: true,
-      invoked: false,
-      guidance: null,
-      guidanceSource: (state.contract.guidance?.configured === true || state.contract.manualGuidance?.configured === true) ? 'manual-state-file' : 'none',
-      disabledReason: `hook ${hook} is not eligible for runtime guidance`,
-      provider: state.runtimeConfig.provider,
-      model: state.runtimeConfig.model,
-      conversation: state.contract.conversation,
-    });
-  }
-  const recentEvents = getSubconsciousEvents(agent, 12);
-  const retrievedMemories = retrieveSubconsciousMemories(state.memoryState, promptPayload);
-  if (state.memoryState?.store) {
-    state.memoryState.store.lastRetrievedAt = new Date().toISOString();
-    state.memoryState.store.lastRetrievedQuery = retrievedMemories.queryText || null;
-    state.memoryState.store.lastRetrievedIds = retrievedMemories.matches.map((row) => row.id);
-    writeSubconsciousMemoryStore(state.memoryState);
-  }
-  const prompt = buildSubconsciousInvokePrompt(agent, promptPayload, state, recentEvents, retrievedMemories);
-  const started = Date.now();
-
-  try {
-    const llm = await callSubconsciousRuntimeLlm(state, prompt);
-    const parsed = parseSubconsciousInvokeResponse(llm.content);
-    const guidance = parsed.guidance || '';
-    const nowIso = new Date().toISOString();
-    const storedEpisode = appendSubconsciousMemoryEpisode(state.memoryState, promptPayload, parsed);
-    const conversationAfter = syncSubconsciousConversationState(state, promptPayload, {
-      at: nowIso,
-      hook,
-      toolName: promptPayload.toolName,
-      runtimeInvoked: true,
-      runtimeProvider: state.runtimeConfig.provider,
-      runtimeModel: state.runtimeConfig.model,
-      guidancePreview: guidance ? guidance.slice(0, 320) : '',
-      guidanceAt: guidance ? nowIso : null,
-      guidanceSource: guidance ? 'runtime-llm' : 'none',
-    });
-    const currentConversation = applyConversationSnapshotToContract(state, conversationAfter);
-    const nextLetta = {
-      ...(state.letta && typeof state.letta === 'object' ? state.letta : {}),
-      lastInvocation: {
-        ok: true,
-        hook,
-        ts: Date.now(),
-        at: nowIso,
-        provider: state.runtimeConfig.provider,
-        model: state.runtimeConfig.model,
-        latencyMs: Date.now() - started,
-        guidancePreview: guidance ? guidance.slice(0, 240) : '',
-        error: null,
-        summary: parsed.summary,
-        memoryRetrieval: {
-          query: retrievedMemories.queryText || '',
-          matchCount: retrievedMemories.matches.length,
-          matchIds: retrievedMemories.matches.map((row) => row.id),
-          storedEpisodeId: storedEpisode?.id || null,
-        },
-        conversation: {
-          sessionId: currentConversation?.sessionId || promptPayload.sessionId || null,
-          transcriptPath: currentConversation?.transcriptPath || promptPayload.transcriptPath || null,
-          userTurnCount: currentConversation?.userTurnCount ?? 0,
-          assistantTurnCount: currentConversation?.assistantTurnCount ?? 0,
-        },
-      },
-      lastRuntimeGuidance: {
-        text: guidance,
-        preview: guidance ? guidance.slice(0, 600) : '',
-        updatedAt: nowIso,
-        hook,
-        summary: parsed.summary,
-        guidanceSource: guidance ? 'runtime-llm' : 'none',
-        sessionId: currentConversation?.sessionId || promptPayload.sessionId || null,
-        transcriptPath: currentConversation?.transcriptPath || promptPayload.transcriptPath || null,
-      },
-      updatedAt: nowIso,
-    };
-    safeWriteJsonFile(state.lettaPath, nextLetta);
-    return res.json({
-      ok: true,
-      invoked: true,
-      guidance,
-      guidanceSource: guidance ? 'runtime-llm' : 'none',
-      provider: state.runtimeConfig.provider,
-      model: state.runtimeConfig.model,
-      latencyMs: Date.now() - started,
-      usage: llm.usage || null,
-      summary: parsed.summary,
-      memoryRetrieval: {
-        query: retrievedMemories.queryText || '',
-        matchCount: retrievedMemories.matches.length,
-        matches: retrievedMemories.matches,
-        storedEpisodeId: storedEpisode?.id || null,
-      },
-      conversation: state.contract.conversation,
-    });
-  } catch (e) {
-    const nowIso = new Date().toISOString();
-    const conversationAfter = syncSubconsciousConversationState(state, promptPayload, {
-      at: nowIso,
-      hook,
-      toolName: promptPayload.toolName,
-      runtimeInvoked: false,
-      runtimeProvider: state.runtimeConfig.provider,
-      runtimeModel: state.runtimeConfig.model,
-    });
-    applyConversationSnapshotToContract(state, conversationAfter);
-    const nextLetta = {
-      ...(state.letta && typeof state.letta === 'object' ? state.letta : {}),
-      lastInvocation: {
-        ok: false,
-        hook,
-        ts: Date.now(),
-        at: nowIso,
-        provider: state.runtimeConfig.provider,
-        model: state.runtimeConfig.model,
-        latencyMs: Date.now() - started,
-        guidancePreview: '',
-        error: String(e?.message || e),
-        summary: 'runtime invocation failed',
-      },
-      updatedAt: nowIso,
-    };
-    safeWriteJsonFile(state.lettaPath, nextLetta);
-    return res.status(502).json({
-      ok: false,
-      error: 'runtime invocation failed',
-      detail: String(e?.message || e),
-      provider: state.runtimeConfig.provider,
-      model: state.runtimeConfig.model,
-      conversation: state.contract.conversation,
-    });
-  }
-});
-
-app.get('/api/subconscious/events', (req, res) => {
-  const limitRaw = Number.parseInt(req.query.limit, 10);
-  const limit = Number.isFinite(limitRaw) && limitRaw > 0
-    ? Math.min(limitRaw, SUBCONSCIOUS_EVENT_HISTORY_LIMIT)
-    : 120;
-  const agent = normalizeLooseAgentName(req.query.agent);
-  if (agent) {
-    return res.json({ ok: true, agent, events: getSubconsciousEvents(agent, limit) });
-  }
-  const merged = [];
-  for (const rows of subconsciousEventsByAgent.values()) {
-    merged.push(...rows);
-  }
-  merged.sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
-  return res.json({ ok: true, events: merged.slice(-limit) });
-});
-
-app.get('/api/subconscious/events/:name', (req, res) => {
-  const agent = normalizeLooseAgentName(req.params.name);
-  if (!agent) return res.status(400).json({ error: 'invalid agent name' });
-  const limitRaw = Number.parseInt(req.query.limit, 10);
-  const limit = Number.isFinite(limitRaw) && limitRaw > 0
-    ? Math.min(limitRaw, SUBCONSCIOUS_EVENT_HISTORY_LIMIT)
-    : 120;
-  return res.json({ ok: true, agent, events: getSubconsciousEvents(agent, limit) });
-});
-
-// ── Tasks CRUD ───────────────────────────────────────────────────────
-const _tokenFromTaskAssignee = r => { const t = taskStore.getTask(r.params?.id); return t?.assignee || ''; };
-function parseTaskPageInt(value, fallback = 0) {
-  const n = Number.parseInt(value, 10);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
-}
-function parseTaskPageLimit(value) {
-  const n = Number.parseInt(value, 10);
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return Math.min(n, 500);
-}
-
-function respondTaskStoreError(res, error, fallbackMessage) {
-  if (error.code === 'not_found') return res.status(404).json({ error: error.message });
-  if (error.code === 'persistence_failed') return res.status(503).json({ error: error.message });
-  if (error.code) return res.status(400).json({ error: error.message });
-  return res.status(500).json({ error: fallbackMessage });
-}
-
-function notifyTaskAssignee(task) {
-  if (!task || !task.assignee) return;
-  if (!isAgentRecord(agents[task.assignee])) return;
-  const title = (task.title || '').trim() || '(untitled)';
-  const desc = (task.description || '').trim();
-  const summary = `New task assigned: ${title} (${task.id}, ${task.priority})`;
-  const full = [
-    `You have been assigned a new task.`,
-    `id: ${task.id}`,
-    `title: ${title}`,
-    `priority: ${task.priority}`,
-    `status: ${task.status}`,
-    desc ? `description: ${desc}` : 'description: (none)',
-  ].join('\n');
-  try {
-    dispatchInternalDirectMessage({
-      from: 'system',
-      to: task.assignee,
-      type: 'inform',
-      priority: 'normal',
-      summary,
-      full,
-      schema: {
-        kind: SYSTEM_TASK_ASSIGNED_SCHEMA_KIND,
-        version: 1,
-        payload: { taskId: task.id, priority: task.priority, title },
-      },
-    });
-  } catch (e) {
-    // Best-effort notification: task creation is the primary contract and must
-    // succeed even if push-relay/queue isn't healthy. Surface for ops without
-    // failing the request.
-    console.warn(`[task] failed to notify assignee ${task.assignee} of ${task.id}: ${e.message}`);
-  }
-}
-
-app.post('/api/tasks', requireBearer, (req, res) => {
-  try {
-    const task = taskStore.createTask(req.body || {});
-    broadcastSSE('task_created', task);
-    notifyTaskAssignee(task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to create task');
-  }
-});
-
-app.get('/api/tasks', (req, res) => {
-  const filters = {};
-  if (req.query.assignee) filters.assignee = req.query.assignee;
-  if (req.query.status) filters.status = req.query.status;
-  if (req.query.priority) filters.priority = req.query.priority;
-  if (req.query.label) filters.label = req.query.label;
-  const offset = parseTaskPageInt(req.query.offset, 0);
-  const limit = parseTaskPageLimit(req.query.limit);
-  let taskRows = taskStore.listTasks(filters);
-  if (offset > 0 || limit !== null) {
-    taskRows = taskRows.slice(offset, limit === null ? undefined : offset + limit);
-  }
-  const tasks = taskRows.map(task => {
-    if (!task.assignee) return task;
-    const snapshot = supervisorSnapshotStore.getTarget(task.assignee);
-    if (!snapshot) return task;
-    return { ...task, health: { state: snapshot.state, confidence: snapshot.confidence, reason: snapshot.reason, suggested_action: snapshot.suggested_action, domain: snapshot.domain, pattern: snapshot.pattern, assessed_at: snapshot.assessed_at, assessed_by: snapshot.supervisor } };
-  });
-  return res.json(tasks);
-});
-
-app.get('/api/tasks/:id', (req, res) => {
-  const task = taskStore.getTask(req.params.id);
-  if (!task) return res.status(404).json({ error: 'task not found' });
-  // Read-through: enrich health from supervisor snapshot store
-  const enriched = { ...task };
-  if (task.assignee) {
-    const snapshot = supervisorSnapshotStore.getTarget(task.assignee);
-    if (snapshot) {
-      enriched.health = {
-        state: snapshot.state,
-        confidence: snapshot.confidence,
-        reason: snapshot.reason,
-        suggested_action: snapshot.suggested_action,
-        domain: snapshot.domain,
-        pattern: snapshot.pattern,
-        assessed_at: snapshot.assessed_at,
-        assessed_by: snapshot.supervisor,
-      };
-    }
-  }
-  return res.json(enriched);
-});
-
-app.patch('/api/tasks/:id', requireBearer, (req, res) => {
-  try {
-    const task = taskStore.updateTask(req.params.id, req.body || {});
-    broadcastSSE('task_updated', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to update task');
-  }
-});
-
-app.patch('/api/tasks/:id/execution', requireAgentToken(_tokenFromTaskAssignee), (req, res) => {
-  try {
-    const task = taskStore.updateTaskExecution(req.params.id, req.body || {});
-    broadcastSSE('task_updated', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to update task execution');
-  }
-});
-
-app.delete('/api/tasks/:id', requireBearer, (req, res) => {
-  try {
-    const task = taskStore.deleteTask(req.params.id);
-    if (!task) return res.status(404).json({ error: 'task not found' });
-    broadcastSSE('task_deleted', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to delete task');
-  }
-});
-
-app.post('/api/tasks/:id/accept', requireAgentToken(_tokenFromTaskAssignee), (req, res) => {
-  try {
-    const task = taskStore.transitionTask(req.params.id, 'accepted');
-    broadcastSSE('task_updated', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to accept task');
-  }
-});
-
-app.post('/api/tasks/:id/transition', requireAgentToken(_tokenFromTaskAssignee), (req, res) => {
-  try {
-    const status = (typeof req.body?.status === 'string') ? req.body.status.trim() : '';
-    if (!status) return res.status(400).json({ error: 'status is required' });
-    const task = taskStore.transitionTask(req.params.id, status, req.body);
-    broadcastSSE('task_updated', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to transition task');
-  }
-});
-
-app.post('/api/tasks/:id/comments', requireBearer, (req, res) => {
-  try {
-    const task = taskStore.addComment(req.params.id, req.body || {});
-    broadcastSSE('task_updated', task);
-    return res.json({ ok: true, task });
-  } catch (error) {
-    return respondTaskStoreError(res, error, 'failed to add comment');
-  }
-});
-
-app.get('/api/agents/:name/tasks', (req, res) => {
-  const name = normalizeAgentName(req.params.name);
-  if (!name) return res.status(400).json({ error: 'invalid agent name' });
-  const snapshot = supervisorSnapshotStore.getTarget(name);
-  const tasks = taskStore.listTasks({ assignee: name }).map(task => {
-    if (!snapshot) return task;
-    return { ...task, health: { state: snapshot.state, confidence: snapshot.confidence, reason: snapshot.reason, suggested_action: snapshot.suggested_action, domain: snapshot.domain, pattern: snapshot.pattern, assessed_at: snapshot.assessed_at, assessed_by: snapshot.supervisor } };
-  });
-  return res.json(tasks);
-});
-
 // ── Framework Presets CRUD ─────────────────────────────────────────────
 app.get('/api/framework-presets', requireBearer, (_req, res) => {
   return res.json(frameworkPresets.map(p => ({
@@ -9445,54 +5986,6 @@ app.delete('/api/framework-presets/:id', requireBearer, (req, res) => {
     return res.status(503).json({ error: 'framework preset persistence failed' });
   }
   return res.json({ ok: true, preset: { ...removed, apiKey: removed.apiKey ? true : null } });
-});
-
-app.post('/api/task-graphs', requireBearer, (req, res) => {
-  try {
-    const created = taskGraphStore.createGraph(req.body || {});
-    const graph = taskGraphStore.advanceGraph(created.id) || created;
-    return res.json({ ok: true, graph });
-  } catch (error) {
-    return respondTaskGraphError(res, error, 'failed to create task graph');
-  }
-});
-
-app.get('/api/task-graphs', (req, res) => {
-  try {
-    const status = normalizeOptionalText(req.query?.status, 32);
-    return res.json(taskGraphStore.listGraphs(status ? { status } : {}));
-  } catch (error) {
-    return respondTaskGraphError(res, error, 'failed to list task graphs');
-  }
-});
-
-app.get('/api/task-graphs/:id', (req, res) => {
-  const graph = taskGraphStore.getGraph(req.params.id);
-  if (!graph) return res.status(404).json({ error: 'task graph not found' });
-  return res.json(graph);
-});
-
-app.delete('/api/task-graphs/:id', requireBearer, (req, res) => {
-  try {
-    const graph = taskGraphStore.deleteGraph(req.params.id);
-    if (!graph) return res.status(404).json({ error: 'task graph not found' });
-    return res.json({ ok: true, graph });
-  } catch (error) {
-    return respondTaskGraphError(res, error, 'failed to delete task graph');
-  }
-});
-
-app.patch('/api/task-graphs/:id/nodes/:nodeId', requireAgentToken(_tokenFromNodeAssignee), (req, res) => {
-  try {
-    taskGraphStore.updateNode(req.params.id, req.params.nodeId, req.body || {});
-    const graph = taskGraphStore.advanceGraph(req.params.id) || taskGraphStore.getGraph(req.params.id);
-    if (!graph) return res.status(404).json({ error: 'task graph not found' });
-    const node = taskGraphStore.getNode(req.params.id, req.params.nodeId);
-    if (!node) return res.status(404).json({ error: 'task graph node not found' });
-    return res.json({ ok: true, graph, node });
-  } catch (error) {
-    return respondTaskGraphError(res, error, 'failed to update task graph node');
-  }
 });
 
 // ── Alerts CRUD ───────────────────────────────────────────────────────
@@ -10071,26 +6564,11 @@ app.post('/api/messages', requireAgentToken(_tokenFromBody), (req, res) => {
   if (!dispatchResult.ok) {
     return res.status(dispatchResult.status || 503).json({ error: dispatchResult.error || 'message persistence failed' });
   }
-  let taskGraph = null;
-  try {
-    taskGraph = handleTaskGraphMessageHook(msg);
-  } catch (error) {
-    return res.status(taskGraphErrorStatus(error)).json({
-      error: error?.message || 'task graph hook failed',
-      id: msg.id,
-      messageAccepted: true,
-      warnings,
-      delivery: { suppressed: msg.suppressedRecipients || [], targetKind: directTargetKind || null },
-      taskGraph: null,
-    });
-  }
-
   res.json({
     ok: true,
     id: msg.id,
     warnings,
     delivery: { suppressed: msg.suppressedRecipients || [], targetKind: directTargetKind || null },
-    taskGraph,
   });
 });
 
@@ -10603,9 +7081,6 @@ function startBackgroundLoops() {
 
   scheduleAdaptiveSweepLoop('sweepAgentScopePressure', sweepAgentScopePressure, 'agentScope', AGENT_SCOPE_SWEEP_INTERVAL_MS);
 
-  // Supervisor lifecycle sweep — manages per-agent supervisor tmux sessions
-  scheduleAdaptiveSweepLoop('sweepSupervisorLifecycle', () => supervisorLifecycleManager.sweepAll(), 'supervisorLifecycle', SUPERVISOR_LIFECYCLE_SWEEP_INTERVAL_MS);
-
   // Prune resolved alerts every hour
   trackLifecycleInterval(() => { alertStore.pruneResolved(); }, 3600_000);
 }
@@ -10631,8 +7106,6 @@ export function startServer({ port = PORT, host = '127.0.0.1' } = {}) {
       runAsyncSweep('sweepLocalActivityDurations', sweepLocalActivityDurations, 'localActivity');
       runAsyncSweep('sweepLocalSwapPressure', sweepLocalSwapPressure, 'localSwap');
       runAsyncSweep('sweepAgentScopePressure', sweepAgentScopePressure, 'agentScope');
-      runAsyncSweep('sweepSupervisorLifecycle', () => supervisorLifecycleManager.sweepAll(), 'supervisorLifecycle');
-      try { const orphans = supervisorLifecycleManager.cleanOrphanSessions(); if (orphans.length) console.log(`  Cleaned ${orphans.length} orphan supervisor session(s): ${orphans.join(', ')}`); } catch { /* tmux not available */ }
       console.log(`Agent Chat v2 backend listening on http://${host}:${port}`);
       const agentCount = Object.values(agents).filter(isAgentRecord).length;
       console.log(`  Agents: ${agentCount}, Messages: ${messages.length}, Groups: ${Object.keys(groups).length}`);
@@ -10686,7 +7159,6 @@ export {
   normalizeAgentName,
   normalizeHumanMeta,
   mergeHumanMeta,
-  normalizeAgentTask,
   serializeAgent,
   notificationRouter,
 };

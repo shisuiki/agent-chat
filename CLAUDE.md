@@ -1,1 +1,0 @@
-docs/workspace-claude-md-template.md

@@ -80,7 +80,7 @@ http://127.0.0.1:8084
 启动一个 Agent：
 
 ```bash
-agentchat up-v1 alice codex --project "$HOME/projects/example" --project-mode symlink --fresh
+agentchat up alice "$HOME/projects/example" codex --fresh
 ```
 
 发送消息：
@@ -126,10 +126,10 @@ Agent Chat 有两种安装 profile：
 
 | Profile | 从哪里安装 | 安装内容 | CLI 范围 | 适用场景 |
 | --- | --- | --- | --- | --- |
-| Full local stack | 仓库根目录，`./install-full.sh` | 后端、控制台、本地 push relay、可选 Matrix bridge、完整 CLI 链接、本地 skills、MCP 配置 | 完整 `bin/agentchat`，包含 `up-v1`、`project`、`graph`、`audit`、`benchmark`、`sync-skills` 和本地 service 命令 | 这台机器负责后端、控制台、本地 Agent 或 Matrix bridge |
+| Full local stack | 仓库根目录，`./install-full.sh` | 后端、控制台、本地 push relay、可选 Matrix bridge、完整 CLI 链接、本地 skills、MCP 配置 | 完整 `bin/agentchat`，包含 `resume-id`、`audit`、`sync-skills` 和本地 service 命令 | 这台机器负责后端、控制台、本地 Agent 或 Matrix bridge |
 | Remote relay | `remote/install-remote.sh` 或生成的 `remote-dist` | 远程 push relay、远程辅助 CLI、MCP 配置、可选 git checkout 自动部署 | 面向 relay 运维、远程 Agent 启动、状态、发送、更新、service、verify 和维护的最小命令集 | 这台机器只运行连接回已有后端的 Agent |
 
-Full installer 会把 `bin/` 下的可执行辅助命令链接到配置的 `--bin-dir` 路径。Remote relay installer 只链接远程辅助命令集。Remote relay 安装有意比 full install 更小，因此 `up-v1`、`project`、`graph`、`audit` 等命令属于 full local stack，不属于 standalone remote relay 包。
+Full installer 会把 `bin/` 下的可执行辅助命令链接到配置的 `--bin-dir` 路径。Remote relay installer 只链接远程辅助命令集。Remote relay 安装有意比 full install 更小，因此 `resume-id`、`audit`、`sync-skills` 等命令属于 full local stack，不属于 standalone remote relay 包。
 
 ## 卸载
 
@@ -255,7 +255,7 @@ agentchat verify-remote --samples 2 --interval 16 --expect-version <short-sha>
 
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
-| `AGENTCHAT_HOMEDIR` | `~/.agentchat` | Agent 主目录根路径 |
+| `AGENTCHAT_HOMEDIR` | `~/.agentchat` | 每个 Agent 状态目录的根路径（`agents/agent_<name>/state`：agent token、MCP pid） |
 | `AGENTCHAT_AGENT_TOKEN_MODE` | `.env.example` 中为 `hard` | 每个 Agent token 的校验模式 |
 | `AGENT_IDLE_THRESHOLD_MS` | `20000` | 推送投递前判断空闲的阈值 |
 | `AGENT_SCOPE_MONITOR_ENABLED` | `true` | 启用本地资源监控 |
@@ -286,16 +286,6 @@ agentchat verify-remote --samples 2 --interval 16 --expect-version <short-sha>
 | `MATRIX_TRUST_MODE` | `audit` | 房间信任策略：`enforce`、`audit` 或 `off` |
 | `MATRIX_OPERATOR_MXIDS` | 空 | 允许执行高权限命令的 Matrix 用户 |
 
-### Supervisor 与 LLM
-
-| 变量 | 默认值 | 含义 |
-| --- | --- | --- |
-| `SUPERVISOR_ENABLED` | `false` | 启用 supervisor 循环 |
-| `SUPERVISOR_LLM_PROVIDER` | `deepseek` | Supervisor 模型提供商 |
-| `SUPERVISOR_LLM_MODEL` | `deepseek-chat` | Supervisor 模型 |
-| `SUPERVISOR_LLM_KEY` | 占位值 | 提供商 API key |
-| `SUPERVISOR_LIFECYCLE_SWEEP_INTERVAL_MS` | `60000` | Supervisor 生命周期扫描间隔 |
-
 ### 远程与发布门禁
 
 | 变量 | 默认值 | 含义 |
@@ -310,7 +300,7 @@ agentchat verify-remote --samples 2 --interval 16 --expect-version <short-sha>
 常用命令：
 
 ```bash
-agentchat up-v1 alice codex --project "$HOME/projects/example" --project-mode symlink --fresh
+agentchat up alice "$HOME/projects/example" codex --fresh
 agentchat ls
 agentchat send alice "status?"
 agentchat down alice
@@ -325,10 +315,25 @@ agentchat maintain --dry-run
 | 路径 | 用途 |
 | --- | --- |
 | `/` | Agent 总览 |
-| `/agents/<name>` | Agent 详情、终端捕获、任务和审计 |
-| `/tasks` | 任务列表和任务操作 |
+| `/agents/<name>` | Agent 详情、终端捕获 |
 | `/alerts` | 告警面板 |
 | `/config` | Agent 和预设配置 |
+
+### Codex app-server 传输
+
+默认传输仍是 tmux。Codex agent 也可以不用 pane 运行：
+
+```bash
+agentchat up budget "$HOME/work/budget" codex --transport app-server
+```
+
+它会启动一个后台 host（`scripts/agent-host.js`），由 host 拉起 `codex app-server`、恢复该 agent 的线程（`data/agents/<name>/resume-id`），并把每条推送通知作为真实的 turn 投递；agent 仍通过 agent-chat MCP 工具读信和回复。状态目录（`host.sock`、`host.pid`、`host.log`）在 `${AGENTCHAT_HOMEDIR:-~/.agentchat}/agents/agent_<name>/state`。在终端接管对话（同一线程不要同时运行两端）：
+
+```bash
+agentchat down budget                       # turn 运行中会拒绝；会打印 resume id
+codex resume <id>                           # 在终端里继续同一线程
+agentchat up budget --transport app-server  # 退出 codex 后交还给 host
+```
 
 ## 开发
 

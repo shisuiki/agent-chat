@@ -30,22 +30,37 @@ Agentchat manages four distinct room types, each with different creation paths, 
 |----------|-------|
 | Matrix room name | `DM: agentName` |
 | Room preset | `trusted_private_chat` |
-| Stored in | `state.dmRooms` (Map: agentName → roomId) |
-| Created by | `ensureDmRoom()` in `bridge-matrix.js:2883-3043` |
-| Triggered by | POST `/api/dm/ensure` → SSE `dm_ensure` event → bridge |
+| Stored in | `state.dmRooms` (`dm:<agent>:<human>` → roomId), `state.dmLastRooms` (same key → room the human last wrote from) |
+| Created by | `_createDmRoom()` in `bridge-matrix.js` (always under `_withDmKeyLock(key)`) |
+| Triggered by | agent→human reply with no room yet, POST `/api/dm/ensure` → SSE `dm_ensure`, or `!dm <agent>` |
 
-Creation flow:
+The `<human>` part of the key is `humanPairKey()`: the human's real MXID when
+known (`state.humanMxids`, recorded from event senders, joined members and the
+user directory), reduced to the lower-cased localpart for our own server and
+kept as the full lower-cased MXID for federated users. `dm_ensure`, `!dm`,
+replies and inbound adoption all produce the same key.
+
+Room choice for an agent→human reply (`send_message(to=<human>)`):
 ```
-POST /api/dm/ensure { agent: "alice" }
-  → backend broadcasts SSE event: dm_ensure { agent: "alice" }
-  → bridge receives SSE event
-  → bridge calls ensureDmRoom("alice")
-    → checks state.dmRooms for existing room
-    → if none: creates Matrix room "DM: alice"
-    → invites bot + agent puppet + human operator
-    → sets room avatar (synced from agent avatar)
-    → saves roomId to state.dmRooms
+1. reply_to   → source room of the replied-to message, if it was a DM between
+                this agent and this human (never a group room)
+2. last_used  → state.dmLastRooms[key]
+3. dm_room    → state.dmRooms[key] (incl. legacy key formats)
+   rooms the human left/rejected are skipped, never re-invited
+4. none of the above → create "DM: <agent>" + invite, ONLY if the human is a
+   known Matrix user (seen MXID, MATRIX_GREETING/OPERATOR/TRUSTED_INVITER_MXIDS,
+   or greeted); web/CLI humans such as `operator` get a bridge warning instead
 ```
+
+A human message in a room classified as an agent DM records the room as the
+pair's last-used room and, if the pair has no DM yet (e.g. the human created
+the DM in their client), adopts it into `state.dmRooms` (`state.adoptedDmRooms`;
+adopted rooms are never renamed). A room mapped to a group is always routed as
+the group, even with a single agent joined.
+
+Invites are sent only by `createRoom` or by an explicit `!dm` / `dm_ensure`
+(which is also how a human re-opens a DM they left). Blocked-agent alerts post
+only into an existing room and never create one.
 
 **Key**: DM rooms are excluded from group mapping and reconciliation. The `parseDmAgentName()` function (`bridge-matrix.js:693-699`) extracts the agent name from the `DM: agentName` room name format.
 
@@ -263,7 +278,10 @@ The periodic room scan (every 120s during bridge operation) detects joined rooms
 {
   "botToken": "syt_...",
   "agentTokens": { "agentName": "syt_..." },
-  "dmRooms": { "agentName": "!roomId:server" },
+  "dmRooms": { "dm:agentName:human": "!roomId:server", "agentA:agentB": "!roomId:server" },
+  "dmLastRooms": { "dm:agentName:human": "!roomId:server" },
+  "adoptedDmRooms": { "!roomId:server": { "key": "dm:agentName:human", "adoptedAt": 0 } },
+  "humanMxids": { "human": "@human:server" },
   "botDmRooms": { "agentName": "!roomId:server" },
   "roomGroupMap": { "!roomId:server": "groupName" },
   "groupRoomMap": { "groupName": "!roomId:server" },
@@ -272,6 +290,11 @@ The periodic room scan (every 120s during bridge operation) detects joined rooms
   "roomAvatars": { "!roomId:server": "mxc://server/mediaId" }
 }
 ```
+
+`bridge-state.json` is written atomically (temp file + fsync + rename) and the
+previous good copy is kept as `bridge-state.json.bak`. An unreadable primary is
+recovered from the backup; if both are unreadable the bridge exits 1 instead of
+starting with an empty state.
 
 ### 4.2 dmRooms
 

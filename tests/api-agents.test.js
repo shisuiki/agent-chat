@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import request from 'supertest';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import os from 'os';
 import path from 'path';
 import { createBackendTestContext } from './helpers/backend-test-runtime.js';
 
@@ -91,18 +92,6 @@ describe('backend agents API', () => {
           blocked: true,
           blockedReason: 'interactive-confirm',
         },
-      },
-      supervisorState: {
-        agents: {
-          alpha: {
-            lastStatus: 'active',
-            runtimeLaunch: {
-              sessionName: 'supervisor-alpha',
-              tmuxTarget: 'supervisor-alpha:0.0',
-            },
-          },
-        },
-        selectionCursor: 0,
       },
     });
 
@@ -228,6 +217,8 @@ describe('backend agents API', () => {
     expect(second.status).toBe(409);
     expect(second.body.error).toContain('already online');
     expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(spawnMock.mock.calls[0][0]).toBe(path.resolve('bin', 'agentchat'));
+    expect(spawnMock.mock.calls[0][1]).toEqual(['up', 'starter', 'claude']);
 
     const agent = await request(context.app).get('/api/agents/starter');
     expect(agent.status).toBe(200);
@@ -244,6 +235,65 @@ describe('backend agents API', () => {
       offlineReason: null,
       state: 'starting',
     });
+  });
+});
+
+describe('backend agents API with retired agent-home records', () => {
+  let context;
+  let homeRoot;
+  let manifestPath;
+  const manifestText = JSON.stringify({ name: 'stray', id: 'agent_stray', layoutVersion: 1 });
+
+  beforeAll(async () => {
+    homeRoot = mkdtempSync(path.join(os.tmpdir(), 'agent-chat-retired-home-'));
+    const strayHome = path.join(homeRoot, 'agents', 'agent_stray');
+    mkdirSync(path.join(strayHome, 'state'), { recursive: true });
+    manifestPath = path.join(strayHome, 'agent.json');
+    writeFileSync(manifestPath, manifestText);
+    context = await createBackendTestContext('agent-chat-retired-home-test-', {
+      agents: {
+        former: {
+          name: 'former',
+          type: 'codex',
+          kind: 'agent',
+          online: false,
+          manualDown: true,
+          offlineReason: 'agent-down',
+          workdir: '/srv/agents/former/workdir',
+          homeDir: '/srv/agents/former',
+          stateDir: '/srv/agents/former/state',
+          agentId: 'agent_former',
+          agentModelVersion: '1.1',
+          layoutVersion: 1,
+          managedProjects: [{ name: 'proj', path: '/srv/agents/former/workdir/projects/proj', source: 'copy' }],
+          runtimeProfile: { primary: { framework: 'codex', model: 'gpt-5', apiKey: 'secret' } },
+        },
+      },
+      groups: {},
+      env: { AGENTCHAT_HOMEDIR: homeRoot },
+    });
+  });
+
+  afterAll(() => {
+    context.cleanup();
+    rmSync(homeRoot, { recursive: true, force: true });
+  });
+
+  test('loads former agent-home records and serves only the plain workdir', async () => {
+    const response = await request(context.app).get('/api/agents/former');
+    expect(response.status).toBe(200);
+    expect(response.body.workdir).toBe('/srv/agents/former/workdir');
+    for (const field of ['homeDir', 'stateDir', 'agentId', 'agentModelVersion', 'layoutVersion', 'managedProjects', 'runtimeProfile']) {
+      expect(response.body).not.toHaveProperty(field);
+    }
+    expect(readJson(agentsPath(context.runtimeDir)).former.runtimeProfile.primary.apiKey).toBe('secret');
+  });
+
+  test('does not register or rewrite agent homes found on disk', async () => {
+    const response = await request(context.app).get('/api/agents').query({ view: 'names' });
+    expect(response.body).toEqual(['former']);
+    expect(readFileSync(manifestPath, 'utf-8')).toBe(manifestText);
+    expect((await request(context.app).get('/api/agents/former/launch-env')).status).toBe(404);
   });
 });
 

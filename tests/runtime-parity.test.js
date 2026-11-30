@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { readFileSync } from 'fs';
 import path from 'path';
-import { pathToFileURL } from 'url';
 
 describe('runtime parity regressions', () => {
   test('MCP auto-registration uses the shared server identity resolver', () => {
@@ -50,11 +49,9 @@ describe('runtime parity regressions', () => {
       expect(source).not.toContain('Bulk-export all AGENT_CHAT_* vars');
       expect(source).not.toContain('awk \'index($0, "AGENT_CHAT_") == 1\'');
       expect(source).not.toContain('write_launch_env "AGENTCHAT_RUNTIME_PROFILE_PRIMARY_JSON"');
-      expect(source).not.toContain('write_launch_env "AGENTCHAT_RUNTIME_PROFILE_SUPERVISOR_JSON"');
       expect(source).not.toContain('write_launch_env "AGENTCHAT_AGENT_MODEL_VERSION"');
       expect(source).not.toContain('write_launch_env "AGENTCHAT_AGENT_HOME"');
       expect(source).not.toContain('write_launch_env "AGENTCHAT_AGENT_WORKDIR"');
-      expect(source).not.toContain('write_launch_env "AGENTCHAT_SUBCONSCIOUS_PLUGIN_ROOT"');
     }
   });
 
@@ -67,34 +64,14 @@ describe('runtime parity regressions', () => {
       expect(source).toContain('Error: --resume-id cannot be combined with --fresh.');
       expect(source).toContain('SESSION_ID="${EXPLICIT_RESUME_ID:-$SAVED_SESSION_ID}"');
     }
-
-    const upV1Source = readFileSync(path.resolve('bin/agent-up-v1'), 'utf-8');
-    expect(upV1Source).toContain('--fresh --resume-id <uuid>');
-    expect(upV1Source).toContain('EXPLICIT_RESUME_ID="$2"');
-    expect(upV1Source).toContain('PASS_ARGS+=("$1" "$2")');
-    expect(upV1Source).toContain('require_backend_name_absent_for_explicit_resume "$NAME"');
   });
 
-  test('deployment and upstream helpers avoid machine-specific hardcoded home paths', async () => {
+  test('deployment helpers avoid machine-specific hardcoded home paths', () => {
     const autodeploySource = readFileSync(path.resolve('scripts/agentchat-stable-autodeploy.sh'), 'utf-8');
     const autostartSource = readFileSync(path.resolve('bin/agentchat-autostart.sh'), 'utf-8');
-    const previousRoot = process.env.AGENT_CHAT_ROOT;
-    const previousUpstreamRoot = process.env.UPSTREAM_CLAUDE_SUBCONSCIOUS_ROOT;
-    try {
-      process.env.AGENT_CHAT_ROOT = '/tmp/agent-chat-root';
-      delete process.env.UPSTREAM_CLAUDE_SUBCONSCIOUS_ROOT;
-      const moduleUrl = pathToFileURL(path.resolve('lib/upstream-claude-subconscious.js')).href;
-      const upstreamModule = await import(`${moduleUrl}?test=${Date.now()}`);
 
-      expect(autodeploySource).not.toMatch(/\/home\/[a-z_][a-z0-9_-]*\/.*agent-chat/);
-      expect(autostartSource).not.toMatch(/export HOME="\/home\/[a-z_][a-z0-9_-]*"/);
-      expect(upstreamModule.UPSTREAM_CLAUDE_SUBCONSCIOUS_ROOT).toBe('/tmp/claude-subconscious');
-    } finally {
-      if (previousRoot === undefined) delete process.env.AGENT_CHAT_ROOT;
-      else process.env.AGENT_CHAT_ROOT = previousRoot;
-      if (previousUpstreamRoot === undefined) delete process.env.UPSTREAM_CLAUDE_SUBCONSCIOUS_ROOT;
-      else process.env.UPSTREAM_CLAUDE_SUBCONSCIOUS_ROOT = previousUpstreamRoot;
-    }
+    expect(autodeploySource).not.toMatch(/\/home\/[a-z_][a-z0-9_-]*\/.*agent-chat/);
+    expect(autostartSource).not.toMatch(/export HOME="\/home\/[a-z_][a-z0-9_-]*"/);
   });
 
   test('push-relay check_inbox hint exists', () => {

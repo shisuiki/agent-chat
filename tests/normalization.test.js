@@ -10,11 +10,6 @@ import {
   BLOCK_TIER_SOFT,
   BLOCK_TIER_TRANSIENT,
 } from '../lib/blocked-patterns.js';
-import {
-  evaluateCondition,
-  getNestedValue,
-  normalizeNodes,
-} from '../lib/task-graph.js';
 
 function writeJson(filePath, value) {
   writeFileSync(filePath, JSON.stringify(value, null, 2));
@@ -32,18 +27,15 @@ async function importBackend(seed = {}) {
   writeJson(path.join(dataDir, 'cursors.json'), seed.cursors || {});
   writeJson(path.join(dataDir, 'servers.json'), seed.servers || {});
   writeJson(path.join(dataDir, 'agent_runtime.json'), seed.agentRuntime || {});
-  writeJson(path.join(dataDir, 'supervisor_state.json'), seed.supervisorState || { agents: {}, selectionCursor: 0 });
   writeJson(path.join(dataDir, 'local_activity_sweep.json'), { selectionCursor: 0 });
   writeJson(path.join(dataDir, '.msg_counter'), 0);
 
   normalizationEnvSnapshot = snapshotEnv([
     'AGENT_CHAT_RUNTIME_DIR',
-    'SUPERVISOR_ENABLED',
     'AGENT_SCOPE_MONITOR_ENABLED',
     'AGENT_JSON_WRITE_BATCH_MS',
   ]);
   process.env.AGENT_CHAT_RUNTIME_DIR = runtimeDir;
-  process.env.SUPERVISOR_ENABLED = 'false';
   process.env.AGENT_SCOPE_MONITOR_ENABLED = 'false';
   process.env.AGENT_JSON_WRITE_BATCH_MS = '0';
 
@@ -88,33 +80,6 @@ describe('normalization helpers', () => {
     expect(mergeHumanMeta({ owner: 'alice' }, { owner: null })).toEqual({ owner: null });
   });
 
-  test('normalizeAgentTask rejects invalid waiting declarations', async () => {
-    const imported = await importBackend({
-      agents: {
-        alpha: { name: 'alpha', kind: 'agent', online: true, server: null },
-      },
-    });
-    runtimeDir = imported.runtimeDir;
-    const { normalizeAgentTask } = imported.module;
-
-    expect(normalizeAgentTask({
-      id: 'task-1',
-      owner: 'alpha',
-      status: 'waiting',
-      updated_at: new Date().toISOString(),
-      heartbeat_at: new Date().toISOString(),
-      waiting_reason: 'need review',
-    }, 'alpha')).toBe(null);
-
-    expect(normalizeAgentTask({
-      id: 'task-1',
-      owner: 'alpha',
-      status: 'active',
-      updated_at: new Date().toISOString(),
-      heartbeat_at: new Date().toISOString(),
-    }, 'alpha')).toMatchObject({ id: 'task-1', owner: 'alpha', status: 'active' });
-  });
-
   test('serializeAgent derives online state from server liveness and normalizes nested fields', async () => {
     const imported = await importBackend({
       agents: {
@@ -126,13 +91,6 @@ describe('normalization helpers', () => {
           manualDown: false,
           human: { owner: ' Alice ', notes: 'hidden legacy' },
           managedProjects: [{ name: 'proj', path: '/tmp/proj', source: 'cli' }],
-          task: {
-            id: 'task-1',
-            owner: 'alpha',
-            status: 'active',
-            updated_at: new Date().toISOString(),
-            heartbeat_at: new Date().toISOString(),
-          },
         },
       },
       servers: {
@@ -168,13 +126,7 @@ describe('normalization helpers', () => {
       manualDown: false,
       human: { owner: ' Alice ', notes: 'legacy' },
       managedProjects: [{ name: 'proj', path: '/tmp/proj', source: 'cli' }],
-      task: {
-        id: 'task-1',
-        owner: 'alpha',
-        status: 'active',
-        updated_at: new Date().toISOString(),
-        heartbeat_at: new Date().toISOString(),
-      },
+      runtimeProfile: { primary: { framework: 'claude', apiKey: 'secret' } },
     });
 
     expect(serialized.online).toBe(false);
@@ -182,67 +134,10 @@ describe('normalization helpers', () => {
     expect(serialized.blocked).toBe(true);
     expect(serialized.blockedTier).toBe(1);
     expect(serialized.human).toEqual({ owner: 'Alice' });
-    expect(serialized.managedProjects).toEqual([{ name: 'proj', path: '/tmp/proj', source: 'cli', originPath: null }]);
-    expect(serialized.task).toMatchObject({ id: 'task-1', owner: 'alpha', status: 'active' });
+    expect(serialized).not.toHaveProperty('managedProjects');
+    expect(serialized).not.toHaveProperty('runtimeProfile');
     expect(serialized.workspacePath).toBe('/tmp/work');
     expect(serialized.mcpPresent).toBe(false);
-  });
-
-  test('normalizeNodes rejects missing deps, self deps, and cycles', () => {
-    expect(() => normalizeNodes({
-      a: { assignee: 'alpha', description: 'A', depends_on: ['missing'] },
-    })).toThrow(/depends on missing node/);
-
-    expect(() => normalizeNodes({
-      a: { assignee: 'alpha', description: 'A', depends_on: ['a'] },
-    })).toThrow(/cannot depend on itself/);
-
-    expect(() => normalizeNodes({
-      a: { assignee: 'alpha', description: 'A', depends_on: ['b'] },
-      b: { assignee: 'beta', description: 'B', depends_on: ['a'] },
-    })).toThrow(/dependency cycle detected/);
-  });
-
-  test('getNestedValue traverses plain paths and blocks dangerous prototype segments', () => {
-    expect(getNestedValue({ a: { b: 3 } }, 'a.b')).toBe(3);
-    expect(getNestedValue({ a: { b: 3 } }, 'a.c')).toBe(undefined);
-    expect(getNestedValue({}, '__proto__.toString')).toBe(undefined);
-    expect(getNestedValue({}, 'constructor.prototype')).toBe(undefined);
-  });
-
-  test('evaluateCondition handles equality, waiting deps, failed deps, and guarded paths', () => {
-    const graph = {
-      nodes: {
-        a: { status: 'complete', result: { value: 7 } },
-        b: { status: 'pending', result: null },
-        c: { status: 'failed', result: null },
-      },
-    };
-
-    expect(evaluateCondition(graph, {
-      depends_on: ['a'],
-      condition: { dep: 'a', path: 'value', eq: 7 },
-    })).toBe(true);
-
-    expect(evaluateCondition(graph, {
-      depends_on: ['a'],
-      condition: { dep: 'a', path: 'value', neq: 7 },
-    })).toBe(false);
-
-    expect(evaluateCondition(graph, {
-      depends_on: ['b'],
-      condition: { dep: 'b', path: 'value', eq: 1 },
-    })).toBe(null);
-
-    expect(evaluateCondition(graph, {
-      depends_on: ['c'],
-      condition: { dep: 'c', path: 'value', eq: 1 },
-    })).toBe(false);
-
-    expect(evaluateCondition(graph, {
-      depends_on: ['a'],
-      condition: { dep: 'a', path: '__proto__.toString' },
-    })).toBe(false);
   });
 
   test('blocked patterns retain intended tiers and match representative prompts', () => {

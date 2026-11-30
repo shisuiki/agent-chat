@@ -8,7 +8,7 @@ Agent Chat is a local-first coordination system for Claude Code, Codex, and othe
 
 | Component | Role |
 | --- | --- |
-| `backend-v2.js` | Central API, durable JSON stores, agent registry, task graphs, alerts, SSE stream, auth boundary |
+| `backend-v2.js` | Central API, durable JSON stores, agent registry, alerts, SSE stream, auth boundary |
 | `server.js` | Local dashboard and queue/reminder delivery surface |
 | `push-relay.js` | Local SSE consumer that injects notifications into local tmux panes |
 | `mcp-server.js` | Per-agent MCP server exposing messaging tools to Claude/Codex |
@@ -80,7 +80,7 @@ http://127.0.0.1:8084
 Start an agent:
 
 ```bash
-agentchat up-v1 alice codex --project "$HOME/projects/example" --project-mode symlink --fresh
+agentchat up alice "$HOME/projects/example" codex --fresh
 ```
 
 Send a message:
@@ -126,10 +126,10 @@ Agent Chat has two installation profiles:
 
 | Profile | Install from | Installs | CLI scope | Use when |
 | --- | --- | --- | --- | --- |
-| Full local stack | repository root, `./install-full.sh` | Backend, dashboard, local push relay, optional Matrix bridge, full CLI links, local skills, MCP config | Full `bin/agentchat`, including `up-v1`, `project`, `graph`, `audit`, `benchmark`, `sync-skills`, and local service commands | This machine owns the backend, dashboard, local agents, or Matrix bridge |
+| Full local stack | repository root, `./install-full.sh` | Backend, dashboard, local push relay, optional Matrix bridge, full CLI links, local skills, MCP config | Full `bin/agentchat`, including `resume-id`, `audit`, `sync-skills`, and local service commands | This machine owns the backend, dashboard, local agents, or Matrix bridge |
 | Remote relay | `remote/install-remote.sh` or generated `remote-dist` | Remote push relay, remote helper CLI, MCP config, optional git-checkout autodeploy | Minimal remote commands for relay operation, remote agent launch, status, send, update, service, verify, and maintenance | This machine only runs agents that connect back to an existing backend |
 
-The full installer links every executable helper from `bin/` into the configured `--bin-dir` path. The remote relay installer links the remote helper set only. Remote relay installs are intentionally smaller than full installs, so commands such as `up-v1`, `project`, `graph`, and `audit` are available from the full local stack, not from standalone remote relay packages.
+The full installer links every executable helper from `bin/` into the configured `--bin-dir` path. The remote relay installer links the remote helper set only. Remote relay installs are intentionally smaller than full installs, so commands such as `resume-id`, `audit`, and `sync-skills` are available from the full local stack, not from standalone remote relay packages.
 
 ## Uninstallation
 
@@ -255,7 +255,7 @@ Most local configuration lives in `.env`. The installer creates it from `.env.ex
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `AGENTCHAT_HOMEDIR` | `~/.agentchat` | Agent home root |
+| `AGENTCHAT_HOMEDIR` | `~/.agentchat` | Root of per-agent state dirs (`agents/agent_<name>/state`: agent token, MCP pid) |
 | `AGENTCHAT_AGENT_TOKEN_MODE` | `hard` in `.env.example` | Per-agent token enforcement mode |
 | `AGENT_IDLE_THRESHOLD_MS` | `20000` | Idle threshold for push delivery |
 | `AGENT_SCOPE_MONITOR_ENABLED` | `true` | Enable local resource monitoring |
@@ -286,16 +286,6 @@ Most local configuration lives in `.env`. The installer creates it from `.env.ex
 | `MATRIX_TRUST_MODE` | `audit` | Room trust policy: `enforce`, `audit`, or `off` |
 | `MATRIX_OPERATOR_MXIDS` | empty | Matrix users allowed to operate privileged commands |
 
-### Supervisor and LLM
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `SUPERVISOR_ENABLED` | `false` | Enable supervisor loops |
-| `SUPERVISOR_LLM_PROVIDER` | `deepseek` | Supervisor model provider |
-| `SUPERVISOR_LLM_MODEL` | `deepseek-chat` | Supervisor model |
-| `SUPERVISOR_LLM_KEY` | placeholder | Provider API key |
-| `SUPERVISOR_LIFECYCLE_SWEEP_INTERVAL_MS` | `60000` | Supervisor lifecycle sweep interval |
-
 ### Remote and Release Gates
 
 | Variable | Default | Meaning |
@@ -310,7 +300,7 @@ Most local configuration lives in `.env`. The installer creates it from `.env.ex
 Common commands:
 
 ```bash
-agentchat up-v1 alice codex --project "$HOME/projects/example" --project-mode symlink --fresh
+agentchat up alice "$HOME/projects/example" codex --fresh
 agentchat ls
 agentchat send alice "status?"
 agentchat down alice
@@ -325,10 +315,48 @@ Dashboard pages:
 | Path | Purpose |
 | --- | --- |
 | `/` | Fleet monitor |
-| `/agents/<name>` | Agent detail, terminal capture, tasks, audit |
-| `/tasks` | Task list and task actions |
+| `/agents/<name>` | Agent detail, terminal capture |
 | `/alerts` | Alert dashboard |
 | `/config` | Agent and preset configuration |
+
+### Codex app-server transport
+
+tmux is the default transport. A Codex agent can instead run without a pane:
+
+```bash
+agentchat up budget "$HOME/work/budget" codex --transport app-server [--model <m>] [--extra-args "-c key=value"]
+```
+
+This starts a detached per-agent host (`scripts/agent-host.js`) that spawns `codex app-server`,
+resumes the agent's thread (the id in `data/agents/<name>/resume-id`, or starts and saves a new
+one), and turns every push notification into a real turn (`turn/start`; queued while a turn runs;
+`urgent` uses `turn/steer`). Settings match the tmux launch: workdir as cwd, `--yolo`
+(approval policy `never`, sandbox `danger-full-access`), and the same `-c mcp_servers.agent-chat.*`
+overrides, so the agent still reads and replies through the agent-chat MCP tools.
+
+- State dir `${AGENTCHAT_HOMEDIR:-~/.agentchat}/agents/agent_<name>/state`: `host.sock` (control
+  socket, mode 600: `deliver`, `status`, `interrupt`, `stop`), `host.pid`, `host.log`, `host.json`.
+- The backend shows the agent with `transport: codex-app-server`, `tmux: null`; presence comes from
+  host heartbeats (`POST /api/agents/<name>/host-heartbeat`, stale after `AGENT_HOST_HEARTBEAT_TTL_MS`,
+  default `AGENT_HEARTBEAT_TTL_MS`), not from tmux. push-relay delivers to the host socket and uses
+  the host's turn state for its idle gate. `agentchat ls` shows a TRANSPORT column.
+- The transport is saved in `meta.json`; a plain `agentchat up <name>` reuses it. Use
+  `--transport tmux` to switch back.
+- `--extra-args` only passes `-c/--config/--enable/--disable` to `codex app-server`; TUI flags are
+  ignored with a warning. No pane means no `/clear` injection, pane capture or pane-text compaction
+  signals for these agents.
+- The host restarts a crashed `codex app-server` with backoff (`AGENT_HOST_RESTART_BACKOFF_MS`) and
+  resumes the thread; after `AGENT_HOST_MAX_FAILURES` (default 5) consecutive failures it exits
+  with status 3 and marks the agent offline.
+
+Taking over the conversation in a terminal (never run both at once on the same thread):
+
+```bash
+agentchat down budget                       # refuses while a turn is running; prints the resume id
+agentchat resume-id budget                  # same id, any time
+codex resume <id>                           # interactive session in the agent's workdir, same thread
+agentchat up budget --transport app-server  # after quitting codex: hand it back to the host
+```
 
 ## Development Setup
 

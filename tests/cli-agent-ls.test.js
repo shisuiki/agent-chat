@@ -39,23 +39,10 @@ exit 1
   return `${binDir}:${process.env.PATH}`;
 }
 
-function writeV1Manifest(homeRoot, name, type = 'codex') {
-  const agentId = `agent_${name}`;
-  const homeDir = path.join(homeRoot, 'agents', agentId);
-  const stateDir = path.join(homeDir, 'state');
-  const workdir = path.join(homeDir, 'workdir');
-  mkdirSync(stateDir, { recursive: true });
-  mkdirSync(workdir, { recursive: true });
-  writeFileSync(path.join(homeDir, 'agent.json'), JSON.stringify({
-    id: agentId,
-    name,
-    type,
-    homeDir,
-    stateDir,
-    workdir,
-    agentModelVersion: '1.0',
-  }), 'utf-8');
-  return { homeDir, stateDir, workdir };
+function writeLocalMeta(runtimeDir, name, meta) {
+  const agentDir = path.join(runtimeDir, 'data', 'agents', name);
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(path.join(agentDir, 'meta.json'), JSON.stringify({ name, ...meta }), 'utf-8');
 }
 
 async function runAgentLs(env = {}) {
@@ -76,52 +63,36 @@ afterEach(() => {
 });
 
 describe('agentchat ls cli', () => {
-  test('lists v1 manifests from runtime-derived homes', async () => {
+  test('lists down agents from local metadata with their workdir', async () => {
     const runtimeDir = trackTempDir('agent-chat-ls-runtime-');
-    const homeDir = path.join(runtimeDir, 'homes');
-    const paths = writeV1Manifest(homeDir, 'alpha');
+    const workdir = trackTempDir('agent-chat-ls-workdir-');
+    writeLocalMeta(runtimeDir, 'alpha', { type: 'codex', path: workdir });
     const output = await runAgentLs({
       PATH: setupFakePath(),
       HOME: trackTempDir('agent-chat-ls-home-'),
       AGENT_CHAT_RUNTIME_DIR: runtimeDir,
       AGENT_CHAT_API: 'http://127.0.0.1:1',
-      AGENTCHAT_HOMEDIR: '',
     });
 
     expect(output).toContain('alpha');
     expect(output).toContain('down');
     expect(output).toContain('codex');
-    expect(output).toContain(paths.workdir);
+    expect(output).toContain(workdir);
+    expect(output).not.toContain('VER');
   });
 
-  test('ignores relative AGENTCHAT_HOMEDIR and still lists runtime homes', async () => {
+  test('does not list agent home manifests without local metadata', async () => {
     const runtimeDir = trackTempDir('agent-chat-ls-runtime-');
-    const homeDir = path.join(runtimeDir, 'homes');
-    writeV1Manifest(homeDir, 'beta', 'claude');
+    const homeDir = path.join(runtimeDir, 'homes', 'agents', 'agent_beta');
+    mkdirSync(path.join(homeDir, 'state'), { recursive: true });
+    writeFileSync(path.join(homeDir, 'agent.json'), JSON.stringify({ name: 'beta', type: 'claude' }), 'utf-8');
     const output = await runAgentLs({
       PATH: setupFakePath(),
       HOME: trackTempDir('agent-chat-ls-home-'),
       AGENT_CHAT_RUNTIME_DIR: runtimeDir,
       AGENT_CHAT_API: 'http://127.0.0.1:1',
-      AGENTCHAT_HOMEDIR: 'relative-home',
     });
 
-    expect(output).toContain('beta');
-    expect(output).toContain('claude');
+    expect(output).not.toContain('beta');
   });
-
-  test('keeps legacy home fallback visible', async () => {
-    const fakeHome = trackTempDir('agent-chat-ls-home-');
-    const legacyHome = path.join(fakeHome, '.agentchat');
-    writeV1Manifest(legacyHome, 'legacy');
-    const output = await runAgentLs({
-      PATH: setupFakePath(),
-      HOME: fakeHome,
-      AGENT_CHAT_API: 'http://127.0.0.1:1',
-      AGENTCHAT_HOMEDIR: '',
-      AGENT_CHAT_RUNTIME_DIR: '',
-    });
-
-    expect(output).toContain('legacy');
-  }, 10000);
 });

@@ -28,7 +28,6 @@ describe('provenance metadata (5.8.3 Layer 1)', () => {
     writeJson(path.join(dataDir, 'local_activity_sweep.json'), { selectionCursor: 0 });
 
     process.env.AGENT_CHAT_RUNTIME_DIR = runtimeDir;
-    process.env.SUPERVISOR_ENABLED = 'false';
     process.env.AGENT_SCOPE_MONITOR_ENABLED = 'false';
     process.env.MATRIX_OPERATOR_MXIDS = '@ops:matrix.test';
 

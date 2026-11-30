@@ -10,7 +10,7 @@ fi
 # agent-up — Quick agent launcher with resume support
 #
 # Usage:
-#   agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"]
+#   agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"] [--transport tmux|app-server]
 #
 # If path is omitted, reads from saved meta.json (previous agent-down).
 # If --fresh is not set, resume-id is required for strict resume (no silent fallback).
@@ -23,6 +23,7 @@ fi
 #   agent-up news ~/laplace/news claude --model claude-opus-4-1             # fixed model
 #   agent-up coder ~/laplace/repo codex --model gpt-5.3-codex-spark         # codex model
 #   agent-up ops ~/laplace/ops codex --extra-args "--approval-mode never"   # custom startup args
+#   agent-up budget ~/work/budget codex --transport app-server              # codex via app-server host, no tmux
 
 set -euo pipefail
 
@@ -39,7 +40,6 @@ _resolve_script_dir() {
 SCRIPT_DIR="$(_resolve_script_dir)"
 BASE_DIR="$(dirname "$SCRIPT_DIR")"
 DATA_DIR=""
-SUBCONSCIOUS_SETUP_SCRIPT="$BASE_DIR/scripts/configure-v1-subconscious.js"
 
 # Load .env if present
 ENV_FILE="$BASE_DIR/.env"
@@ -83,7 +83,7 @@ AUTH_HEADER=""
 
 usage() {
   cat <<'USAGE'
-Usage: agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"]
+Usage: agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--attach] [--allow-shared-workspace] [--model <model>] [--extra-args "<args>"] [--transport tmux|app-server]
 
   name         tmux session name / agent name
   path         working directory (optional if previously saved)
@@ -94,6 +94,10 @@ Usage: agent-up <name> [path] [claude|codex] [--fresh] [--resume-id <uuid>] [--a
   --allow-shared-workspace allow launching when another agent already uses the same path
   --model      model name passed to claude/codex at startup
   --extra-args additional raw startup args passed to claude/codex
+  --transport  tmux (default) runs the agent in a tmux pane; app-server (codex only) runs a
+               detached host driving `codex app-server` and delivers messages as real turns
+               (state dir: host.sock, host.pid, host.log). Defaults to the transport saved
+               in meta.json. Stop with `agentchat down <name>`.
 USAGE
 }
 
@@ -332,39 +336,11 @@ PY
 register_backend_agent() {
   local payload
   payload=$(NAME="$NAME" TYPE="$TYPE" TMUX="${NAME}:0.0" SERVER="$SERVER_ID" \
-    AGENT_MODEL_VERSION="${SAVED_AGENT_MODEL_VERSION:-}" \
-    AGENT_LAYOUT_VERSION="${SAVED_LAYOUT_VERSION:-}" \
-    AGENT_ID="${SAVED_AGENT_ID:-}" \
-    AGENT_HOME_DIR="${SAVED_HOME_DIR:-}" \
-    AGENT_WORKDIR="${SAVED_WORKDIR:-}" \
-    AGENT_STATE_DIR="${SAVED_STATE_DIR:-}" \
-    SUBCONSCIOUS_ENABLED="${SAVED_SUBCONSCIOUS_ENABLED:-}" \
     python3 - <<'PY'
 import json
 import os
 
 server = os.environ.get("SERVER", "").strip() or None
-def parse_int(text):
-    try:
-        n = int(str(text or "").strip())
-        return n if n > 0 else None
-    except Exception:
-        return None
-
-def parse_bool(text):
-    t = str(text or "").strip().lower()
-    if t in ("1", "true", "yes", "on"):
-        return True
-    if t in ("0", "false", "no", "off"):
-        return False
-    return None
-
-def parse_abs(text):
-    value = str(text or "").strip()
-    if value and value.startswith("/"):
-        return value
-    return None
-
 payload = {
     "name": os.environ["NAME"],
     "type": os.environ["TYPE"],
@@ -372,32 +348,6 @@ payload = {
     "server": server,
     "manualDown": False,
 }
-agent_model_version = str(os.environ.get("AGENT_MODEL_VERSION", "")).strip()
-if agent_model_version:
-    payload["agentModelVersion"] = agent_model_version
-
-layout_version = parse_int(os.environ.get("AGENT_LAYOUT_VERSION", ""))
-if layout_version is not None:
-    payload["layoutVersion"] = layout_version
-
-agent_id = str(os.environ.get("AGENT_ID", "")).strip()
-if agent_id:
-    payload["agentId"] = agent_id
-
-home_dir = parse_abs(os.environ.get("AGENT_HOME_DIR", ""))
-workdir = parse_abs(os.environ.get("AGENT_WORKDIR", ""))
-state_dir = parse_abs(os.environ.get("AGENT_STATE_DIR", ""))
-if home_dir:
-    payload["homeDir"] = home_dir
-if workdir:
-    payload["workdir"] = workdir
-if state_dir:
-    payload["stateDir"] = state_dir
-
-subconscious_enabled = parse_bool(os.environ.get("SUBCONSCIOUS_ENABLED", ""))
-if subconscious_enabled is not None:
-    payload["subconsciousEnabled"] = subconscious_enabled
-
 print(json.dumps(payload))
 PY
 )
@@ -497,6 +447,7 @@ TYPE=""
 MODEL=""
 EXTRA_ARGS=""
 EXPLICIT_RESUME_ID=""
+TRANSPORT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -534,6 +485,14 @@ while [ $# -gt 0 ]; do
         exit 1
       fi
       EXTRA_ARGS="$2"
+      shift 2
+      ;;
+    --transport)
+      if [ $# -lt 2 ]; then
+        echo "Error: --transport requires a value (tmux or app-server)" >&2
+        exit 1
+      fi
+      TRANSPORT="$2"
       shift 2
       ;;
     claude|codex)
@@ -574,8 +533,7 @@ TMP_RUNTIME_DIR="$AGENT_DATA/tmp"
 # If resume-id already exists (e.g. recovered via agent-down), keep resume path.
 if [ -z "$EXPLICIT_RESUME_ID" ] && [ ! -f "$META_FILE" ] && [ "$FRESH" = false ] && [ ! -f "$RESUME_FILE" ]; then
   FRESH=true
-# v1 agent: up-v1 pre-creates meta.json + dangling resume-id symlink before first launch.
-# Detect this case: symlink exists but target is missing → treat as fresh.
+# Dangling resume-id symlink (pre-created, never captured) → treat as fresh.
 elif [ -z "$EXPLICIT_RESUME_ID" ] && [ "$FRESH" = false ] && [ ! -f "$RESUME_FILE" ] && [ -L "$RESUME_FILE" ]; then
   FRESH=true
 fi
@@ -585,76 +543,37 @@ SAVED_TYPE=""
 SAVED_MODEL=""
 SAVED_EXTRA_ARGS=""
 SAVED_SESSION_ID=""
-SAVED_AGENT_MODEL_VERSION=""
-SAVED_LAYOUT_VERSION=""
-SAVED_AGENT_ID=""
-SAVED_HOME_DIR=""
-SAVED_WORKDIR=""
 SAVED_STATE_DIR=""
-SAVED_SUBCONSCIOUS_ENABLED=""
-SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK=""
-SAVED_RUNTIME_PROFILE_PRIMARY_MODEL=""
-SAVED_RUNTIME_PROFILE_PRIMARY_EXTRA_ARGS=""
-SAVED_RUNTIME_PROFILE_PRIMARY_JSON=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_PROVIDER=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_MODEL=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_REASONING=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_FRAMEWORK=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_EXTRA_ARGS=""
-SAVED_RUNTIME_PROFILE_SUPERVISOR_JSON=""
+SAVED_TRANSPORT=""
 if [ -f "$META_FILE" ]; then
   SAVED_PATH=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('path',''))" 2>/dev/null || true)
   SAVED_TYPE=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('type',''))" 2>/dev/null || true)
   SAVED_MODEL=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('model',''))" 2>/dev/null || true)
   SAVED_EXTRA_ARGS=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('extraArgs',''))" 2>/dev/null || true)
   SAVED_SESSION_ID=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('sessionId',''))" 2>/dev/null || true)
-  SAVED_AGENT_MODEL_VERSION=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('agentModelVersion',''))" 2>/dev/null || true)
-  SAVED_LAYOUT_VERSION=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('layoutVersion',''))" 2>/dev/null || true)
-  SAVED_AGENT_ID=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('agentId',''))" 2>/dev/null || true)
-  SAVED_HOME_DIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('homeDir',''))" 2>/dev/null || true)
-  SAVED_WORKDIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('workdir',''))" 2>/dev/null || true)
   SAVED_STATE_DIR=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('stateDir',''))" 2>/dev/null || true)
-  SAVED_SUBCONSCIOUS_ENABLED=$(python3 -c "import json; d=json.load(open('$META_FILE')); print('1' if d.get('subconsciousEnabled') is True else ('0' if d.get('subconsciousEnabled') is False else ''))" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('framework')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_MODEL=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('model')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_EXTRA_ARGS=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('extraArgs')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_API_BASE_URL=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('apiBaseUrl')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('primary') or {}).get('apiKey')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_PROVIDER=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('provider')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_MODEL=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('model')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_REASONING=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('reasoning')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_FRAMEWORK=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('framework')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_EXTRA_ARGS=$(python3 -c "import json; d=json.load(open('$META_FILE')); print((((d.get('runtimeProfile') or {}).get('supervisor') or {}).get('extraArgs')) or '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_PRIMARY_JSON=$(python3 -c "import json; d=json.load(open('$META_FILE')); v=((d.get('runtimeProfile') or {}).get('primary')); print(json.dumps(v, separators=(',',':')) if isinstance(v, dict) else '')" 2>/dev/null || true)
-  SAVED_RUNTIME_PROFILE_SUPERVISOR_JSON=$(python3 -c "import json; d=json.load(open('$META_FILE')); v=((d.get('runtimeProfile') or {}).get('supervisor')); print(json.dumps(v, separators=(',',':')) if isinstance(v, dict) else '')" 2>/dev/null || true)
-fi
-
-if [ -z "${SAVED_SUBCONSCIOUS_ENABLED:-}" ] && [ -n "${SAVED_HOME_DIR:-}" ] && [ -f "${SAVED_HOME_DIR}/agent.json" ]; then
-  SAVED_SUBCONSCIOUS_ENABLED=$(python3 -c "import json; d=json.load(open('${SAVED_HOME_DIR}/agent.json')); print('1' if d.get('subconsciousEnabled') is True else ('0' if d.get('subconsciousEnabled') is False else ''))" 2>/dev/null || true)
+  SAVED_TRANSPORT=$(python3 -c "import json; d=json.load(open('$META_FILE')); print(d.get('transport',''))" 2>/dev/null || true)
 fi
 
 # Apply defaults from meta
 [ -z "$AGENT_PATH" ] && AGENT_PATH="$SAVED_PATH"
 [ -z "$TYPE" ] && TYPE="${SAVED_TYPE:-claude}"
 [ -z "$TYPE" ] && TYPE="claude"
-[ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK:-}" ] && [[ "$SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK" == "claude" || "$SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK" == "codex" ]] && TYPE="$SAVED_RUNTIME_PROFILE_PRIMARY_FRAMEWORK"
-[ -z "$MODEL" ] && MODEL="${AGENTCHAT_LAUNCH_MODEL:-${SAVED_RUNTIME_PROFILE_PRIMARY_MODEL:-$SAVED_MODEL}}"
-[ -z "$EXTRA_ARGS" ] && EXTRA_ARGS="${AGENTCHAT_LAUNCH_EXTRA_ARGS:-${SAVED_RUNTIME_PROFILE_PRIMARY_EXTRA_ARGS:-$SAVED_EXTRA_ARGS}}"
+[ -z "$MODEL" ] && MODEL="${AGENTCHAT_LAUNCH_MODEL:-$SAVED_MODEL}"
+[ -z "$EXTRA_ARGS" ] && EXTRA_ARGS="${AGENTCHAT_LAUNCH_EXTRA_ARGS:-$SAVED_EXTRA_ARGS}"
+[ -z "$TRANSPORT" ] && TRANSPORT="${SAVED_TRANSPORT:-tmux}"
+case "$TRANSPORT" in
+  tmux) ;;
+  app-server|codex-app-server) TRANSPORT="app-server" ;;
+  *)
+    echo "Error: --transport must be 'tmux' or 'app-server', got '$TRANSPORT'" >&2
+    exit 1
+    ;;
+esac
 # Strip context-length suffix (e.g. [1m], [200k]) — agentchat metadata, not API model name
 MODEL="${MODEL%%\[*\]}"
 
 # ── Auto-resolve path when meta is missing ──────────────────────────
-# Try additional sources: v1 agent home manifest, then backend API.
-if [ -z "$AGENT_PATH" ]; then
-  _v1_home="${AGENTCHAT_HOMEDIR:-$HOME/.agentchat}/agents/agent_${NAME}"
-  if [ -f "$_v1_home/agent.json" ]; then
-    AGENT_PATH=$(_V1_MANIFEST="$_v1_home/agent.json" python3 -c "
-import json, os
-d = json.load(open(os.environ['_V1_MANIFEST']))
-print(d.get('workdir') or '')
-" 2>/dev/null || true)
-  fi
-fi
 if [ -z "$AGENT_PATH" ]; then
   _enc_name=$(url_encode "$NAME")
   _api_detail=$(api_curl "$BACKEND_URL/api/agents/$_enc_name" 2>/dev/null || true)
@@ -662,7 +581,7 @@ if [ -z "$AGENT_PATH" ]; then
     AGENT_PATH=$(printf '%s' "$_api_detail" | python3 -c "
 import json, sys
 d = json.load(sys.stdin)
-print(d.get('workdir') or d.get('homeDir') or d.get('path') or '')
+print(d.get('workdir') or d.get('path') or '')
 " 2>/dev/null || true)
   fi
 fi
@@ -683,6 +602,10 @@ fi
 
 if [ "$TYPE" != "claude" ] && [ "$TYPE" != "codex" ]; then
   echo "Error: type must be 'claude' or 'codex', got '$TYPE'" >&2
+  exit 1
+fi
+if [ "$TRANSPORT" = "app-server" ] && [ "$TYPE" != "codex" ]; then
+  echo "Error: --transport app-server is only supported for codex agents (got '$TYPE')." >&2
   exit 1
 fi
 
@@ -1495,7 +1418,70 @@ if [ "$TYPE" = "codex" ] && [ "$FRESH" = false ]; then
   fi
 fi
 
+# ── App-server host paths (transport app-server) ─────────────────────
+HOST_STATE_DIR="${SAVED_STATE_DIR:-${AGENTCHAT_HOMEDIR:-$HOME/.agentchat}/agents/agent_${NAME}/state}"
+HOST_SOCKET="$HOST_STATE_DIR/host.sock"
+HOST_PID_FILE="$HOST_STATE_DIR/host.pid"
+HOST_LOG="$HOST_STATE_DIR/host.log"
+HOST_CONFIG="$HOST_STATE_DIR/host.json"
+
+# host_ctl '<json request>' -> prints the host's JSON reply; fails when no host answers.
+host_ctl() {
+  [ -S "$HOST_SOCKET" ] || return 1
+  python3 - "$HOST_SOCKET" "$1" <<'PY'
+import socket
+import sys
+
+path, payload = sys.argv[1], sys.argv[2]
+buf = b""
+try:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(5)
+    sock.connect(path)
+    sock.sendall(payload.encode("utf-8") + b"\n")
+    while b"\n" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    sock.close()
+except OSError:
+    raise SystemExit(1)
+line = buf.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+if not line:
+    raise SystemExit(1)
+print(line)
+PY
+}
+
+host_status_field() {
+  local field="$1" payload
+  payload="$(host_ctl '{"op":"status"}' 2>/dev/null)" || return 1
+  FIELD="$field" PAYLOAD="$payload" python3 - <<'PY' 2>/dev/null
+import json
+import os
+value = json.loads(os.environ["PAYLOAD"]).get(os.environ["FIELD"])
+print("" if value is None else value)
+PY
+}
+
 # ── Check existing session ───────────────────────────────────────────
+if [ "$TRANSPORT" = "app-server" ]; then
+  if tmux has-session -t "$TMUX_TARGET" 2>/dev/null; then
+    echo "Error: tmux session '$NAME' is running; two runtimes must not drive the same Codex thread." >&2
+    echo "Stop it first: agentchat down $NAME" >&2
+    exit 1
+  fi
+  if host_ctl '{"op":"status"}' >/dev/null 2>&1; then
+    echo "App-server host for '$NAME' is already running (state: $(host_status_field state || echo unknown), socket: $HOST_SOCKET)."
+    echo "  Log: $HOST_LOG"
+    exit 0
+  fi
+elif host_ctl '{"op":"status"}' >/dev/null 2>&1; then
+  echo "Error: an app-server host for '$NAME' is running (socket: $HOST_SOCKET)." >&2
+  echo "Stop it first: agentchat down $NAME" >&2
+  exit 1
+fi
 if tmux has-session -t "$TMUX_TARGET" 2>/dev/null; then
   # Keep backend online mapping fresh even when session was started outside agent-up.
   register_backend_agent
@@ -1581,6 +1567,187 @@ PY
 }
 ensure_agent_mcp_config
 
+# ── Codex agent-chat MCP wiring ───────────────────────────────────────
+# Inject MCP env vars via -c flags so Codex passes them to the MCP subprocess.
+# Codex strips env vars but honors -c config overrides parsed as TOML.
+# Must target the managed-mcp.json server name (agent-chat), not $MCP_SERVER_NAME
+# which may differ (e.g. agentchat-dev in dev .env).
+# Fills CODEX_MCP_OVERRIDES with `key=value` strings; the tmux launch passes each as
+# `-c <override>` to the Codex TUI and the app-server host passes them to `codex app-server`.
+CODEX_MCP_OVERRIDES=()
+CODEX_MCP_NAME="agent-chat"
+CODEX_MCP_SERVER_JS="$BASE_DIR/mcp-server.js"
+codex_toml_string() {
+  local val="$1"
+  val="${val//\\/\\\\}"
+  val="${val//\"/\\\"}"
+  printf '"%s"' "$val"
+}
+codex_mcp_config() {
+  local key="$1" raw_value="$2"
+  CODEX_MCP_OVERRIDES+=("${key}=${raw_value}")
+}
+codex_mcp_env() {
+  local key="$1" val="$2"
+  if [ -z "$val" ]; then return 0; fi
+  codex_mcp_config "mcp_servers.${CODEX_MCP_NAME}.env.${key}" "$(codex_toml_string "$val")"
+}
+build_codex_mcp_overrides() {
+  CODEX_MCP_OVERRIDES=()
+  codex_mcp_config "mcp_servers.${CODEX_MCP_NAME}.command" "$(codex_toml_string "node")"
+  codex_mcp_config "mcp_servers.${CODEX_MCP_NAME}.args" "[$(codex_toml_string "$CODEX_MCP_SERVER_JS")]"
+  codex_mcp_env AGENT_NAME "$NAME"
+  codex_mcp_env AGENT_CHAT_API "$BACKEND_URL"
+  codex_mcp_env API_TOKEN "${API_TOKEN:-}"
+  if [ -n "$SERVER_ID" ]; then
+    codex_mcp_env AGENT_CHAT_SERVER "$SERVER_ID"
+  fi
+  if [ -n "${SAVED_STATE_DIR:-}" ]; then
+    codex_mcp_env AGENTCHAT_AGENT_STATE_DIR "$SAVED_STATE_DIR"
+  else
+    codex_mcp_env AGENTCHAT_HOMEDIR "${AGENTCHAT_HOMEDIR:-}"
+    codex_mcp_env AGENT_CHAT_RUNTIME_DIR "$RUNTIME_DIR"
+  fi
+}
+
+# `codex app-server` only understands config overrides, not TUI flags.
+APP_SERVER_EXTRA_ARGS=()
+collect_app_server_extra_args() {
+  APP_SERVER_EXTRA_ARGS=()
+  [ -n "$EXTRA_ARGS" ] || return 0
+  local tok
+  while IFS= read -r -d '' tok; do
+    APP_SERVER_EXTRA_ARGS+=("$tok")
+  done < <(EXTRA_ARGS="$EXTRA_ARGS" python3 - <<'PY'
+import os
+import shlex
+import sys
+
+try:
+    tokens = shlex.split(os.environ.get("EXTRA_ARGS", ""))
+except ValueError as exc:
+    print(f"Warning: cannot parse --extra-args ({exc}); ignoring them for app-server.", file=sys.stderr)
+    raise SystemExit(0)
+keep, ignored = [], []
+i = 0
+while i < len(tokens):
+    tok = tokens[i]
+    if tok in ("-c", "--config", "--enable", "--disable") and i + 1 < len(tokens):
+        keep += [tok, tokens[i + 1]]
+        i += 2
+        continue
+    if tok.startswith(("--config=", "--enable=", "--disable=")):
+        keep.append(tok)
+    else:
+        ignored.append(tok)
+    i += 1
+if ignored:
+    print("Warning: app-server transport only honors -c/--config/--enable/--disable from --extra-args; ignoring: "
+          + " ".join(shlex.quote(t) for t in ignored), file=sys.stderr)
+sys.stdout.write("".join(t + "\0" for t in keep))
+PY
+)
+}
+
+launch_app_server_host() {
+  local host_script="$BASE_DIR/scripts/agent-host.js"
+  local codex_bin="${AGENT_HOST_CODEX_BIN:-codex}"
+  if [ ! -f "$host_script" ]; then
+    echo "Error: app-server transport is not available in this installation ($host_script missing)." >&2
+    exit 1
+  fi
+  if ! have_cmd node; then
+    echo "Error: node is required for the app-server host." >&2
+    exit 1
+  fi
+  if ! have_cmd "$codex_bin"; then
+    echo "Error: codex CLI '$codex_bin' not found in PATH." >&2
+    exit 1
+  fi
+  mkdir -p "$HOST_STATE_DIR"
+  chmod 700 "$HOST_STATE_DIR" 2>/dev/null || true
+  build_codex_mcp_overrides
+  collect_app_server_extra_args
+  local host_args=() override
+  for override in "${CODEX_MCP_OVERRIDES[@]}"; do
+    host_args+=("-c" "$override")
+  done
+  if [ "${#APP_SERVER_EXTRA_ARGS[@]}" -gt 0 ]; then
+    host_args+=("${APP_SERVER_EXTRA_ARGS[@]}")
+  fi
+  local fresh_flag="0"
+  [ "$FRESH" = true ] && fresh_flag="1"
+  (
+    umask 077
+    HOST_CONFIG="$HOST_CONFIG" NAME="$NAME" AGENT_PATH="$AGENT_PATH" HOST_STATE_DIR="$HOST_STATE_DIR" \
+      RESUME_FILE="$RESUME_FILE" FRESH_FLAG="$fresh_flag" INIT_PROMPT="$INIT_PROMPT" MODEL="$MODEL" \
+      CODEX_BIN="$codex_bin" BACKEND_URL="$BACKEND_URL" SERVER_ID="$SERVER_ID" \
+      python3 - "${host_args[@]}" <<'PY'
+import json
+import os
+import sys
+
+fresh = os.environ.get("FRESH_FLAG") == "1"
+config = {
+    "name": os.environ["NAME"],
+    "workdir": os.environ["AGENT_PATH"],
+    "stateDir": os.environ["HOST_STATE_DIR"],
+    "resumeIdFile": os.environ["RESUME_FILE"],
+    "fresh": fresh,
+    "initPrompt": os.environ.get("INIT_PROMPT", "") if fresh else None,
+    "model": os.environ.get("MODEL", "") or None,
+    "codexCommand": os.environ.get("CODEX_BIN", "") or "codex",
+    "codexArgs": sys.argv[1:],
+    "backendUrl": os.environ.get("BACKEND_URL", ""),
+    "server": os.environ.get("SERVER_ID", "") or None,
+}
+path = os.environ["HOST_CONFIG"]
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(config, handle, indent=2)
+    handle.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+  )
+  rm -f "$HOST_PID_FILE"
+  touch "$HOST_LOG"
+  chmod 600 "$HOST_LOG" 2>/dev/null || true
+  echo "Starting app-server host for '$NAME' (log: $HOST_LOG)..."
+  if have_cmd setsid; then
+    setsid nohup node "$host_script" --config "$HOST_CONFIG" >>"$HOST_LOG" 2>&1 </dev/null &
+  else
+    nohup node "$host_script" --config "$HOST_CONFIG" >>"$HOST_LOG" 2>&1 </dev/null &
+  fi
+  local launcher_pid=$!
+  local timeout_raw="${AGENT_HOST_READY_TIMEOUT:-90}" timeout i state host_pid dead_checks=0
+  if [[ "$timeout_raw" =~ ^[0-9]+$ ]]; then timeout="$timeout_raw"; else timeout=90; fi
+  for ((i = 0; i < timeout * 2; i++)); do
+    state="$(host_status_field state || true)"
+    case "$state" in
+      idle|running)
+        echo "  Host:   pid $(cat "$HOST_PID_FILE" 2>/dev/null || echo "$launcher_pid"), state $state, socket $HOST_SOCKET"
+        echo "  Thread: $(host_status_field threadId || echo unknown)"
+        return 0
+        ;;
+    esac
+    host_pid="$(cat "$HOST_PID_FILE" 2>/dev/null || true)"
+    # setsid may fork, so the launcher pid can vanish before the host writes host.pid.
+    if ! kill -0 "$launcher_pid" 2>/dev/null && { [ -z "$host_pid" ] || ! kill -0 "$host_pid" 2>/dev/null; }; then
+      dead_checks=$((dead_checks + 1))
+      if [ "$dead_checks" -ge 6 ]; then
+        echo "Error: app-server host for '$NAME' exited during startup. Last log lines:" >&2
+        tail -n 20 "$HOST_LOG" >&2 || true
+        exit 1
+      fi
+    else
+      dead_checks=0
+    fi
+    sleep 0.5
+  done
+  echo "Warning: host for '$NAME' is not ready after ${timeout}s; it keeps retrying in the background (see $HOST_LOG)." >&2
+}
+
 # ── Save meta ─────────────────────────────────────────────────────────
 mkdir -p "$AGENT_DATA"
 mkdir -p "$TMP_RUNTIME_DIR"
@@ -1590,13 +1757,13 @@ echo "$CAPTURE_GUARD_TOKEN" > "$CAPTURE_GUARD_FILE"
 
 NOW=$(python3 -c "from datetime import datetime; print(datetime.now().astimezone().isoformat())" 2>/dev/null || date -Iseconds 2>/dev/null || date +%Y-%m-%dT%H:%M:%S)
 SCOPE_UNIT_META=""
-if [ "$AGENT_SCOPE_ENABLE" = "1" ] && have_cmd systemd-run; then
+if [ "$AGENT_SCOPE_ENABLE" = "1" ] && have_cmd systemd-run && [ "$TRANSPORT" = "tmux" ]; then
   SCOPE_UNIT_META="$(scope_unit_for_agent "$NAME")"
 fi
 if [ -f "$META_FILE" ]; then
   # Update lastUp
   META_FILE="$META_FILE" AGENT_PATH="$AGENT_PATH" TYPE="$TYPE" MODEL="$MODEL" EXTRA_ARGS="$EXTRA_ARGS" SESSION_ID="$SESSION_ID" NOW="$NOW" \
-    AGENT_SCOPE_ENABLE="$AGENT_SCOPE_ENABLE" SCOPE_UNIT_META="$SCOPE_UNIT_META" \
+    TRANSPORT="$TRANSPORT" AGENT_SCOPE_ENABLE="$AGENT_SCOPE_ENABLE" SCOPE_UNIT_META="$SCOPE_UNIT_META" \
     AGENT_SCOPE_MEMORY_HIGH_MB="$AGENT_SCOPE_MEMORY_HIGH_MB" AGENT_SCOPE_MEMORY_MAX_MB="$AGENT_SCOPE_MEMORY_MAX_MB" AGENT_SCOPE_MEMORY_SWAP_MAX_MB="$AGENT_SCOPE_MEMORY_SWAP_MAX_MB" \
     python3 - <<'PY'
 import json
@@ -1610,6 +1777,7 @@ data["type"] = os.environ["TYPE"]
 data["model"] = os.environ["MODEL"]
 data["extraArgs"] = os.environ["EXTRA_ARGS"]
 data["sessionId"] = os.environ["SESSION_ID"]
+data["transport"] = os.environ.get("TRANSPORT", "tmux")
 data["lastUp"] = os.environ["NOW"]
 data["scopeEnabled"] = os.environ.get("AGENT_SCOPE_ENABLE", "0") == "1"
 data["scopeUnit"] = os.environ.get("SCOPE_UNIT_META", "")
@@ -1622,7 +1790,7 @@ PY
 else
   # Create new meta
   META_FILE="$META_FILE" NAME="$NAME" AGENT_PATH="$AGENT_PATH" TYPE="$TYPE" MODEL="$MODEL" EXTRA_ARGS="$EXTRA_ARGS" SESSION_ID="$SESSION_ID" NOW="$NOW" \
-    AGENT_SCOPE_ENABLE="$AGENT_SCOPE_ENABLE" SCOPE_UNIT_META="$SCOPE_UNIT_META" \
+    TRANSPORT="$TRANSPORT" AGENT_SCOPE_ENABLE="$AGENT_SCOPE_ENABLE" SCOPE_UNIT_META="$SCOPE_UNIT_META" \
     AGENT_SCOPE_MEMORY_HIGH_MB="$AGENT_SCOPE_MEMORY_HIGH_MB" AGENT_SCOPE_MEMORY_MAX_MB="$AGENT_SCOPE_MEMORY_MAX_MB" AGENT_SCOPE_MEMORY_SWAP_MAX_MB="$AGENT_SCOPE_MEMORY_SWAP_MAX_MB" \
     python3 - <<'PY'
 import json
@@ -1635,6 +1803,7 @@ data = {
     "model": os.environ["MODEL"],
     "extraArgs": os.environ["EXTRA_ARGS"],
     "sessionId": os.environ["SESSION_ID"],
+    "transport": os.environ.get("TRANSPORT", "tmux"),
     "scopeEnabled": os.environ.get("AGENT_SCOPE_ENABLE", "0") == "1",
     "scopeUnit": os.environ.get("SCOPE_UNIT_META", ""),
     "scopeMemoryHighMB": int(os.environ.get("AGENT_SCOPE_MEMORY_HIGH_MB", "0") or 0),
@@ -1646,6 +1815,25 @@ data = {
 with open(os.environ["META_FILE"], "w") as f:
     json.dump(data, f, indent=2)
 PY
+fi
+
+# ── Build init prompt for fresh starts ────────────────────────────────
+INIT_PROMPT="Your name is ${NAME}. You have an MCP tool server called '${MCP_SERVER_NAME}' for communicating with other agents and humans. Key tools: check_inbox() to read messages, send_message(to, summary, full) to DM, post(group, summary, full, mentions) for group messages, whoami() to see your identity and available agents/groups. Check your inbox now to see if there are any messages for you."
+CLAUDE_MODE_GUARD="Critical runtime rule: do not enter Plan mode or Select mode in this multi-agent tmux environment, because interactive mode switching cannot be completed. Stay in default mode and continue execution directly. Save this rule in memory and follow it for the whole session."
+
+# ── App-server transport: detached host instead of a tmux pane ───────
+if [ "$TRANSPORT" = "app-server" ]; then
+  launch_app_server_host
+  post_lifecycle "Agent '$NAME' started (codex, app-server) on ${SERVER_ID:-local}" "Agent '$NAME' (codex, app-server host) started in $AGENT_PATH on ${SERVER_ID:-local}"
+  echo ""
+  echo "Agent '$NAME' (codex, app-server) launched in $AGENT_PATH"
+  echo "  Log:    $HOST_LOG"
+  echo "  Stop:   agentchat down $NAME"
+  echo "  Meta:   $META_FILE"
+  if [ "$ATTACH" = true ]; then
+    echo "Note: app-server agents have no pane to attach to; follow the log instead: tail -f $HOST_LOG"
+  fi
+  exit 0
 fi
 
 # ── Create tmux session ──────────────────────────────────────────────
@@ -1708,87 +1896,6 @@ write_launch_env_from_env() {
   fi
 }
 
-IS_V1_AGENT=0
-if [[ "${SAVED_AGENT_MODEL_VERSION:-}" == 1* ]] && [ -n "${SAVED_HOME_DIR:-}" ] && [ -n "${SAVED_WORKDIR:-}" ] && [ -n "${SAVED_STATE_DIR:-}" ]; then
-  IS_V1_AGENT=1
-fi
-
-V1_SUBCONSCIOUS_ENABLED="0"
-V1_SUBCONSCIOUS_PLUGIN_ROOT=""
-V1_SUBCONSCIOUS_SETTINGS_PATH=""
-V1_SUBCONSCIOUS_LETTA_PATH=""
-V1_SUBCONSCIOUS_LETTA_AGENT_ID=""
-V1_SUBCONSCIOUS_EVENT_URL=""
-V1_SUBCONSCIOUS_INVOKE_URL=""
-
-configure_v1_subconscious() {
-  [ "$IS_V1_AGENT" = "1" ] || return 0
-  [ "$TYPE" = "claude" ] || return 0
-  [ -f "$SUBCONSCIOUS_SETUP_SCRIPT" ] || {
-    echo "Warning: missing subconscious setup script: $SUBCONSCIOUS_SETUP_SCRIPT" >&2
-    return 0
-  }
-
-  local enabled_flag event_url setup_json
-  enabled_flag="true"
-  if [ "${SAVED_SUBCONSCIOUS_ENABLED:-}" = "0" ]; then
-    enabled_flag="false"
-  fi
-  event_url="${AGENTCHAT_SUBCONSCIOUS_EVENT_URL:-$BACKEND_URL/api/subconscious/events}"
-
-  if ! setup_json="$(
-    AGENTCHAT_SUBCONSCIOUS_EVENT_URL="$event_url" \
-      node "$SUBCONSCIOUS_SETUP_SCRIPT" \
-        --agent-name "$NAME" \
-        --agent-id "${SAVED_AGENT_ID:-$NAME}" \
-        --workdir "$SAVED_WORKDIR" \
-        --state-dir "$SAVED_STATE_DIR" \
-        --enabled "$enabled_flag" \
-        --event-url "$event_url" 2>/dev/null
-  )"; then
-    echo "Warning: subconscious setup failed for '$NAME'; continuing without hook wiring." >&2
-    return 0
-  fi
-
-  [ -n "$setup_json" ] || {
-    echo "Warning: subconscious setup returned empty response for '$NAME'." >&2
-    return 0
-  }
-
-  eval "$(
-    SETUP_JSON="$setup_json" python3 - <<'PY' 2>/dev/null || true
-import json
-import os
-import shlex
-
-raw = os.environ.get("SETUP_JSON", "")
-try:
-    data = json.loads(raw)
-except Exception:
-    raise SystemExit(0)
-
-def emit(key, value):
-    print(f"{key}={shlex.quote(str(value))}")
-
-emit("V1_SUBCONSCIOUS_ENABLED", "1" if data.get("enabled") is True else "0")
-emit("V1_SUBCONSCIOUS_PLUGIN_ROOT", data.get("pluginRoot") or "")
-emit("V1_SUBCONSCIOUS_SETTINGS_PATH", data.get("settingsPath") or "")
-emit("V1_SUBCONSCIOUS_LETTA_PATH", data.get("lettaPath") or "")
-emit("V1_SUBCONSCIOUS_LETTA_AGENT_ID", data.get("lettaAgentId") or "")
-emit("V1_SUBCONSCIOUS_EVENT_URL", data.get("eventUrl") or "")
-emit("V1_SUBCONSCIOUS_INVOKE_URL", data.get("invokeUrl") or "")
-PY
-  )"
-
-  if [ "$V1_SUBCONSCIOUS_ENABLED" = "1" ]; then
-    echo "  Subconscious hooks: enabled ($V1_SUBCONSCIOUS_SETTINGS_PATH)"
-  else
-    echo "  Subconscious hooks: disabled by metadata"
-  fi
-}
-
-configure_v1_subconscious
-
 LAUNCH_ENV_FILE="$AGENT_DATA/launch-env.sh"
 : > "$LAUNCH_ENV_FILE"
 chmod 600 "$LAUNCH_ENV_FILE"
@@ -1805,67 +1912,6 @@ elif [ -n "$RUNTIME_DIR" ]; then
   write_launch_env "AGENT_CHAT_RUNTIME_DIR" "$RUNTIME_DIR"
 fi
 write_launch_env_from_env "AGENTCHAT_HOMEDIR"
-if [ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_API_BASE_URL:-}" ]; then
-  write_launch_env "ANTHROPIC_BASE_URL" "$SAVED_RUNTIME_PROFILE_PRIMARY_API_BASE_URL"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY:-}" ]; then
-  write_launch_env "ANTHROPIC_API_KEY" "$SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_SUPERVISOR_PROVIDER:-}" ]; then
-  write_launch_env "SUPERVISOR_LLM_PROVIDER" "$SAVED_RUNTIME_PROFILE_SUPERVISOR_PROVIDER"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_SUPERVISOR_MODEL:-}" ]; then
-  write_launch_env "SUPERVISOR_LLM_MODEL" "$SAVED_RUNTIME_PROFILE_SUPERVISOR_MODEL"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_SUPERVISOR_REASONING:-}" ]; then
-  write_launch_env "AGENTCHAT_SUPERVISOR_REASONING_PROFILE" "$SAVED_RUNTIME_PROFILE_SUPERVISOR_REASONING"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_SUPERVISOR_FRAMEWORK:-}" ]; then
-  write_launch_env "AGENTCHAT_SUPERVISOR_FRAMEWORK" "$SAVED_RUNTIME_PROFILE_SUPERVISOR_FRAMEWORK"
-fi
-if [ -n "${SAVED_RUNTIME_PROFILE_SUPERVISOR_EXTRA_ARGS:-}" ]; then
-  write_launch_env "AGENTCHAT_SUPERVISOR_EXTRA_ARGS" "$SAVED_RUNTIME_PROFILE_SUPERVISOR_EXTRA_ARGS"
-fi
-if [ "$IS_V1_AGENT" = "1" ]; then
-  write_launch_env "AGENTCHAT_AGENT_ID" "${SAVED_AGENT_ID:-}"
-  write_launch_env "AGENTCHAT_AGENT_STATE_DIR" "$SAVED_STATE_DIR"
-  write_launch_env "AGENTCHAT_LETTA_STATE_FILE" "$V1_SUBCONSCIOUS_LETTA_PATH"
-  write_launch_env "AGENTCHAT_SUBCONSCIOUS_EVENT_URL" "$V1_SUBCONSCIOUS_EVENT_URL"
-  write_launch_env "AGENTCHAT_SUBCONSCIOUS_INVOKE_URL" "$V1_SUBCONSCIOUS_INVOKE_URL"
-  if [ "$V1_SUBCONSCIOUS_ENABLED" = "1" ]; then
-    write_launch_env "AGENTCHAT_SUBCONSCIOUS_ENABLED" "1"
-    write_launch_env "LETTA_AGENT_ID" "$V1_SUBCONSCIOUS_LETTA_AGENT_ID"
-  else
-    write_launch_env "AGENTCHAT_SUBCONSCIOUS_ENABLED" "0"
-  fi
-fi
-
-# ── Build init prompt for fresh starts ────────────────────────────────
-INIT_PROMPT="Your name is ${NAME}. You have an MCP tool server called '${MCP_SERVER_NAME}' for communicating with other agents and humans. Key tools: check_inbox() to read messages, send_message(to, summary, full) to DM, post(group, summary, full, mentions) for group messages, whoami() to see your identity and available agents/groups. Check your inbox now to see if there are any messages for you."
-CLAUDE_MODE_GUARD="Critical runtime rule: do not enter Plan mode or Select mode in this multi-agent tmux environment, because interactive mode switching cannot be completed. Stay in default mode and continue execution directly. Save this rule in memory and follow it for the whole session."
-
-# ── Pre-approve custom API key in Claude Code settings ───────────────
-if [ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY:-}" ]; then
-  _key_fingerprint="${SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY: -20}"
-  AGENTCHAT_KEY_FP="$_key_fingerprint" python3 -c "
-import json, os
-p = os.path.expanduser('~/.claude.json')
-try:
-    d = json.load(open(p))
-except:
-    d = {}
-r = d.setdefault('customApiKeyResponses', {'approved': [], 'rejected': []})
-if not isinstance(r.get('approved'), list):
-    r['approved'] = []
-fp = os.environ['AGENTCHAT_KEY_FP']
-if fp not in r['approved']:
-    r['approved'].append(fp)
-    json.dump(d, open(p, 'w'), indent=2)
-    print(f'Pre-approved API key fingerprint: ...{fp[-8:]}')
-else:
-    print(f'API key fingerprint already approved: ...{fp[-8:]}')
-" 2>/dev/null || true
-fi
 
 # ── Wait for shell ready in tmux pane ─────────────────────────────────
 # On macOS, zsh startup can be slow (plugins, etc.).  If we send keys
@@ -1932,43 +1978,11 @@ elif [ "$TYPE" = "codex" ]; then
   if [ -n "$EXTRA_ARGS" ]; then
     CODEX_FLAGS="$CODEX_FLAGS $EXTRA_ARGS"
   fi
-  # Inject MCP env vars via -c flags so Codex passes them to the MCP subprocess.
-  # Codex strips env vars but honors -c config overrides parsed as TOML.
-  # Must target the managed-mcp.json server name (agent-chat), not $MCP_SERVER_NAME
-  # which may differ (e.g. agentchat-dev in dev .env).
-  CODEX_MCP_NAME="agent-chat"
-  CODEX_MCP_SERVER_JS="$BASE_DIR/mcp-server.js"
-  codex_toml_string() {
-    local val="$1"
-    val="${val//\\/\\\\}"
-    val="${val//\"/\\\"}"
-    printf '"%s"' "$val"
-  }
-  codex_mcp_config() {
-    local key="$1" raw_value="$2"
-    local arg="${key}=${raw_value}"
+  build_codex_mcp_overrides
+  for _codex_override in "${CODEX_MCP_OVERRIDES[@]}"; do
     # Shell-escape the entire argument so it survives tmux/pane execution
-    CODEX_FLAGS="$CODEX_FLAGS -c $(printf '%q' "$arg")"
-  }
-  codex_mcp_env() {
-    local key="$1" val="$2"
-    if [ -z "$val" ]; then return 0; fi
-    codex_mcp_config "mcp_servers.${CODEX_MCP_NAME}.env.${key}" "$(codex_toml_string "$val")"
-  }
-  codex_mcp_config "mcp_servers.${CODEX_MCP_NAME}.command" "$(codex_toml_string "node")"
-  codex_mcp_config "mcp_servers.${CODEX_MCP_NAME}.args" "[$(codex_toml_string "$CODEX_MCP_SERVER_JS")]"
-  codex_mcp_env AGENT_NAME "$NAME"
-  codex_mcp_env AGENT_CHAT_API "$BACKEND_URL"
-  codex_mcp_env API_TOKEN "${API_TOKEN:-}"
-  if [ -n "$SERVER_ID" ]; then
-    codex_mcp_env AGENT_CHAT_SERVER "$SERVER_ID"
-  fi
-  if [ -n "${SAVED_STATE_DIR:-}" ]; then
-    codex_mcp_env AGENTCHAT_AGENT_STATE_DIR "$SAVED_STATE_DIR"
-  else
-    codex_mcp_env AGENTCHAT_HOMEDIR "${AGENTCHAT_HOMEDIR:-}"
-    codex_mcp_env AGENT_CHAT_RUNTIME_DIR "$RUNTIME_DIR"
-  fi
+    CODEX_FLAGS="$CODEX_FLAGS -c $(printf '%q' "$_codex_override")"
+  done
   if [ "$FRESH" = false ] && [ -f "$RESUME_FILE" ]; then
     RID=$(cat "$RESUME_FILE")
     echo "Resuming codex session: $RID"
@@ -1999,24 +2013,6 @@ elif [ "$TYPE" = "codex" ]; then
       done
     fi
     rm -f "$CODEX_BASELINE_FILE" >/dev/null 2>&1 || true
-  fi
-fi
-
-# Post-launch health check for custom API provider agents
-if [ -n "${SAVED_RUNTIME_PROFILE_PRIMARY_API_KEY:-}" ]; then
-  sleep 8
-  _pane_content=$(tmux capture-pane -t "$TMUX_PANE_TARGET" -p -S -20 2>/dev/null || true)
-  if echo "$_pane_content" | grep -q "Do you want to use this API key"; then
-    echo "WARNING: Stuck at API key prompt — sending auto-accept..."
-    tmux send-keys -t "$TMUX_PANE_TARGET" Up Enter
-    sleep 3
-    _pane_content=$(tmux capture-pane -t "$TMUX_PANE_TARGET" -p -S -10 2>/dev/null || true)
-  fi
-  if echo "$_pane_content" | grep -q "issue with the selected model"; then
-    echo "ERROR: Model validation failed — check model name and API provider compatibility"
-  fi
-  if echo "$_pane_content" | grep -qP "^❯ $"; then
-    echo "Agent started successfully (idle prompt visible)"
   fi
 fi
 

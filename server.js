@@ -1,23 +1,17 @@
 import express from 'express';
-import { readFile as readFileAsync, open, stat as statAsync, appendFile } from 'fs/promises';
-import { appendFileSync, writeFileSync, readFileSync, existsSync, mkdirSync, lstatSync, rmSync, unlinkSync, readdirSync, renameSync } from 'fs';
+import { readFile as readFileAsync, open, appendFile } from 'fs/promises';
+import { appendFileSync, writeFileSync, readFileSync, existsSync, mkdirSync, unlinkSync, readdirSync, renameSync } from 'fs';
 import { execFile } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { promisify } from 'util';
-import { defaultAgentchatHomeDir, resolveAgentDocsPaths, resolveV1ManifestForAgent } from './lib/agent-home-v1.js';
+import { defaultAgentchatHomeDir } from './lib/agent-state-dir.js';
 import { detectPaneBusyState } from './lib/pane-activity.js';
 import { assertRuntimeDir, isLocalAgentServer as isLocalServerIdentity, resolveLocalServerId } from './lib/runtime-dir-guard.js';
 import { enforceStartupConfig } from './lib/startup-config.js';
 import { createDashboardMutationBoundary } from './lib/dashboard/request-boundary.js';
 import { installDashboardPageRoutes } from './lib/dashboard/page-routes.js';
-import {
-  installAlertProxyRoutes,
-  installSubconsciousEventProxyRoutes,
-  installSubconsciousProxyRoutes,
-  installSupervisorProxyRoutes,
-  installTaskProxyRoutes,
-} from './lib/dashboard/proxy-routes.js';
+import { installAlertProxyRoutes } from './lib/dashboard/proxy-routes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.dirname(__filename);
@@ -1165,12 +1159,6 @@ function loadLocalAgentMeta(name) {
   return { metaPath, meta: null };
 }
 
-function loadV1Manifest(name, localMeta = null) {
-  const manifest = resolveV1ManifestForAgent(name, localMeta, process.env);
-  if (manifest) return manifest;
-  return null;
-}
-
 async function readTextFilePayload(filePath, options = {}) {
   const tailLines = Number(options.tailLines) > 0 ? Number(options.tailLines) : 0;
   if (!filePath) {
@@ -1199,12 +1187,26 @@ async function readTextFilePayload(filePath, options = {}) {
   }
 }
 
-async function buildAgentDocsPayload(agentName, workspacePath, v1Manifest = null) {
-  const resolved = resolveAgentDocsPaths(agentName, workspacePath || AGENTCHAT_HOMEDIR, {
-    cwd: REPO_ROOT,
-    v1Manifest,
-    includeWorkspaceFlatDocs: v1Manifest?.workdir ? true : false,
-  });
+function pickAgentsDocFile(docsRoot) {
+  const lower = path.join(docsRoot, 'agents.md');
+  const upper = path.join(docsRoot, 'AGENTS.md');
+  if (existsSync(lower)) return lower;
+  if (existsSync(upper)) return upper;
+  return lower;
+}
+
+function resolveAgentDocsPaths(agentName, workspacePath) {
+  const roots = [...new Set([workspacePath, REPO_ROOT].map(root => path.join(root, 'docs', agentName)))];
+  for (const docsRoot of roots) {
+    const agentsPath = pickAgentsDocFile(docsRoot);
+    const planPath = path.join(docsRoot, 'plan.md');
+    if (existsSync(agentsPath) || existsSync(planPath)) return { docsRoot, agentsPath, planPath };
+  }
+  return { docsRoot: roots[0], agentsPath: pickAgentsDocFile(roots[0]), planPath: path.join(roots[0], 'plan.md') };
+}
+
+async function buildAgentDocsPayload(agentName, workspacePath) {
+  const resolved = resolveAgentDocsPaths(agentName, workspacePath || AGENTCHAT_HOMEDIR);
   const progressPath = path.join(resolved.docsRoot, 'progress.md');
   const [agentsDoc, planDoc, progressDoc] = await Promise.all([
     readTextFilePayload(resolved.agentsPath),
@@ -1225,357 +1227,6 @@ async function buildAgentDocsPayload(agentName, workspacePath, v1Manifest = null
   };
 }
 
-function writeV1Manifest(manifestPath, next) {
-  const dir = path.dirname(manifestPath);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(manifestPath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
-}
-
-function sanitizeManagedProjects(raw) {
-  if (!Array.isArray(raw)) return [];
-  const out = [];
-  const seen = new Set();
-  for (const row of raw) {
-    if (!row || typeof row !== 'object') continue;
-    const name = String(row.name || '').trim();
-    const projectPath = String(row.path || '').trim();
-    if (!name || !projectPath) continue;
-    const abs = path.resolve(projectPath);
-    const source = String(row.source || 'unknown').trim() || 'unknown';
-    const originPath = row.originPath ? path.resolve(String(row.originPath)) : null;
-    const key = `${name}\n${abs}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ name, path: abs, source, originPath });
-  }
-  return out;
-}
-
-function syncLocalAgentMetaFromManifest(name, metaPath, localMeta, manifest, human = null) {
-  if (!metaPath) return null;
-  const nextHuman = (human && typeof human === 'object')
-    ? human
-    : ((manifest?.human && typeof manifest.human === 'object') ? manifest.human : {});
-  const mergedMeta = {
-    ...(localMeta && typeof localMeta === 'object' ? localMeta : {}),
-    name,
-    type: manifest?.type || (localMeta?.type || null),
-    path: manifest?.workdir || (localMeta?.path || null),
-    agentModelVersion: manifest?.agentModelVersion || '1.0',
-    layoutVersion: Number(manifest?.layoutVersion) || 1,
-    agentId: manifest?.id || null,
-    homeDir: manifest?.homeDir || null,
-    workdir: manifest?.workdir || null,
-    stateDir: manifest?.stateDir || null,
-    agentJsonPath: manifest?.agentJsonPath || (manifest?.homeDir ? path.join(manifest.homeDir, 'agent.json') : null),
-    subconsciousEnabled: manifest?.subconsciousEnabled === true,
-    managedProjects: Array.isArray(manifest?.managedProjects) ? manifest.managedProjects : [],
-    human: nextHuman,
-    task: normalizeTaskMeta(manifest?.task, name),
-    runtimeProfile: normalizeRuntimeProfileMeta(manifest?.runtimeProfile),
-  };
-  mkdirSync(path.dirname(metaPath), { recursive: true });
-  writeFileSync(metaPath, `${JSON.stringify(mergedMeta, null, 2)}\n`, 'utf-8');
-  return mergedMeta;
-}
-
-function normalizeHumanSyncMeta(value) {
-  return {
-    owner: normalizeMetaText(value?.owner, 256),
-  };
-}
-
-function buildExpectedBackendAgentHomeState(name, manifest, human = null) {
-  const nextHuman = (human && typeof human === 'object')
-    ? human
-    : ((manifest?.human && typeof manifest?.human === 'object') ? manifest.human : {});
-  return {
-    name,
-    agentModelVersion: manifest?.agentModelVersion || '1.0',
-    layoutVersion: Number(manifest?.layoutVersion) || 1,
-    agentId: manifest?.id || null,
-    homeDir: manifest?.homeDir || null,
-    workdir: manifest?.workdir || null,
-    stateDir: manifest?.stateDir || null,
-    subconsciousEnabled: manifest?.subconsciousEnabled === true,
-    managedProjects: Array.isArray(manifest?.managedProjects) ? sanitizeManagedProjects(manifest.managedProjects) : [],
-    human: normalizeHumanSyncMeta(nextHuman),
-    task: normalizeTaskMeta(manifest?.task, name),
-    runtimeProfile: normalizeRuntimeProfileMeta(manifest?.runtimeProfile),
-  };
-}
-
-function normalizeBackendAgentHomeState(agent, fallbackName = null) {
-  if (!agent || typeof agent !== 'object') return null;
-  return {
-    name: normalizeMetaText(agent.name, 256) || normalizeMetaText(fallbackName, 256) || null,
-    agentModelVersion: agent?.agentModelVersion || '1.0',
-    layoutVersion: Number(agent?.layoutVersion) || 1,
-    agentId: agent?.agentId || null,
-    homeDir: agent?.homeDir || null,
-    workdir: agent?.workdir || null,
-    stateDir: agent?.stateDir || null,
-    subconsciousEnabled: agent?.subconsciousEnabled === true,
-    managedProjects: Array.isArray(agent?.managedProjects) ? sanitizeManagedProjects(agent.managedProjects) : [],
-    human: normalizeHumanSyncMeta(agent?.human),
-    task: normalizeTaskMeta(agent?.task, fallbackName),
-    runtimeProfile: normalizeRuntimeProfileMeta(agent?.runtimeProfile),
-  };
-}
-
-function summarizeBackendStateMismatches(expected, actual) {
-  const fields = [
-    'agentModelVersion',
-    'layoutVersion',
-    'agentId',
-    'homeDir',
-    'workdir',
-    'stateDir',
-    'subconsciousEnabled',
-    'managedProjects',
-    'human',
-    'task',
-    'runtimeProfile',
-  ];
-  const mismatches = [];
-  for (const field of fields) {
-    const expectedJson = JSON.stringify(expected?.[field] ?? null);
-    const actualJson = JSON.stringify(actual?.[field] ?? null);
-    if (expectedJson === actualJson) continue;
-    mismatches.push({
-      field,
-      expected: expected?.[field] ?? null,
-      actual: actual?.[field] ?? null,
-    });
-  }
-  return mismatches;
-}
-
-async function syncBackendAgentHomeState(name, manifest, human = null) {
-  const payload = buildExpectedBackendAgentHomeState(name, manifest, human);
-  const summarizeFailure = async (res, mode, extra = {}) => {
-    let detail = `${mode} ${res.status}`;
-    try {
-      const text = String(await res.text()).trim();
-      if (text) detail = `${detail}: ${text.slice(0, 500)}`;
-    } catch {
-      // ignore response-body read failures
-    }
-    return {
-      ok: false,
-      status: 'failed',
-      stale: true,
-      method: mode,
-      httpStatus: res.status,
-      detail,
-      ...extra,
-    };
-  };
-  const verifyReadback = async (baseResult = {}) => {
-    let readbackRes;
-    try {
-      readbackRes = await backendFetch(`${BACKEND_V2_URL}/api/agents/${encodeURIComponent(name)}`);
-    } catch (e) {
-      return {
-        ok: false,
-        status: 'failed',
-        stale: true,
-        method: baseResult.method || 'readback',
-        httpStatus: baseResult.httpStatus ?? null,
-        patchStatus: baseResult.patchStatus,
-        readbackStatus: null,
-        detail: `readback fetch failed: ${e?.message || 'backend readback failed'}`,
-      };
-    }
-    if (!readbackRes.ok) {
-      return await summarizeFailure(readbackRes, baseResult.method || 'readback', {
-        httpStatus: baseResult.httpStatus ?? null,
-        patchStatus: baseResult.patchStatus,
-        readbackStatus: readbackRes.status,
-      });
-    }
-    let body = null;
-    try {
-      body = await readbackRes.json();
-    } catch {
-      return {
-        ok: false,
-        status: 'failed',
-        stale: true,
-        method: baseResult.method || 'readback',
-        httpStatus: baseResult.httpStatus ?? null,
-        patchStatus: baseResult.patchStatus,
-        readbackStatus: readbackRes.status,
-        detail: 'readback returned invalid json',
-      };
-    }
-    const actual = normalizeBackendAgentHomeState(body, name);
-    if (!actual) {
-      return {
-        ok: false,
-        status: 'failed',
-        stale: true,
-        method: baseResult.method || 'readback',
-        httpStatus: baseResult.httpStatus ?? null,
-        patchStatus: baseResult.patchStatus,
-        readbackStatus: readbackRes.status,
-        detail: 'readback returned invalid agent payload',
-      };
-    }
-    const mismatches = summarizeBackendStateMismatches(payload, actual);
-    if (mismatches.length > 0) {
-      return {
-        ok: false,
-        status: 'failed',
-        stale: true,
-        method: baseResult.method || 'readback',
-        httpStatus: baseResult.httpStatus ?? null,
-        patchStatus: baseResult.patchStatus,
-        readbackStatus: readbackRes.status,
-        mismatches,
-        detail: `readback mismatch: ${mismatches.map(row => row.field).join(', ')}`,
-      };
-    }
-    return {
-      ok: true,
-      status: baseResult.status || 'synced',
-      stale: false,
-      method: baseResult.method || 'readback',
-      httpStatus: baseResult.httpStatus ?? null,
-      patchStatus: baseResult.patchStatus,
-      readbackStatus: readbackRes.status,
-    };
-  };
-  try {
-    const patchRes = await backendFetch(`${BACKEND_V2_URL}/api/agents/${encodeURIComponent(name)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (patchRes.ok) {
-      return await verifyReadback({
-        status: 'synced',
-        method: 'patch',
-        httpStatus: patchRes.status,
-      });
-    }
-    if (patchRes.status !== 404) {
-      return await summarizeFailure(patchRes, 'patch');
-    }
-    const postRes = await backendFetch(`${BACKEND_V2_URL}/api/agents`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (postRes.ok) {
-      return await verifyReadback({
-        status: 'created',
-        method: 'post',
-        httpStatus: postRes.status,
-        patchStatus: patchRes.status,
-      });
-    }
-    return await summarizeFailure(postRes, 'post', { patchStatus: patchRes.status });
-  } catch (e) {
-    return {
-      ok: false,
-      status: 'failed',
-      stale: true,
-      method: 'transport',
-      httpStatus: null,
-      detail: e?.message || 'backend sync failed',
-    };
-  }
-}
-
-function buildProjectsControlPayload(name, manifest) {
-  const nextHuman = (manifest?.human && typeof manifest.human === 'object') ? manifest.human : {};
-  return {
-    ok: true,
-    agent: name,
-    writable: true,
-    v1: true,
-    projectRoot: manifest?.workdir ? path.join(manifest.workdir, 'projects') : null,
-    manifestPath: manifest?.agentJsonPath || (manifest?.homeDir ? path.join(manifest.homeDir, 'agent.json') : null),
-    managedProjects: Array.isArray(manifest?.managedProjects) ? manifest.managedProjects : [],
-  };
-}
-
-function isSubpathOf(parentDir, candidatePath) {
-  const parent = path.resolve(String(parentDir || ''));
-  const candidate = path.resolve(String(candidatePath || ''));
-  if (!parent || !candidate) return false;
-  const rel = path.relative(parent, candidate);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-function buildProvisionArgsForManifest(manifest, localMeta = null, options = {}) {
-  const homeRoot = path.dirname(path.dirname(manifest.homeDir));
-  const args = [
-    path.join(REPO_ROOT, 'scripts', 'provision-v1-agent-home.js'),
-    '--name', manifest.name,
-    '--type', manifest.type || (localMeta?.type || 'claude'),
-    '--agent-id', manifest.id,
-    '--home', homeRoot,
-    '--subconscious-enabled', manifest.subconsciousEnabled === true ? 'true' : 'false',
-  ];
-  if (options.projectPath) {
-    args.push('--project', options.projectPath);
-  }
-  if (options.projectMode) {
-    args.push('--project-mode', options.projectMode);
-  }
-  if (options.projectName) {
-    args.push('--project-name', options.projectName);
-  }
-  return { args, homeRoot };
-}
-
-async function runProvisionForManifest(manifest, localMeta = null, options = {}) {
-  const { args, homeRoot } = buildProvisionArgsForManifest(manifest, localMeta, options);
-  const { stdout = '' } = await execFileAsyncImpl(process.execPath, args, {
-    cwd: REPO_ROOT,
-    encoding: 'utf-8',
-    env: {
-      ...process.env,
-      AGENTCHAT_HOMEDIR: homeRoot,
-    },
-    timeout: 30_000,
-  });
-  return JSON.parse(String(stdout || '{}'));
-}
-
-function buildWorkspaceEntryMigrationPayload(name, manifest, provisionPayload = null) {
-  const workdir = manifest?.workdir || null;
-  const docsDir = workdir ? path.join(workdir, 'docs') : null;
-  return {
-    ok: true,
-    agent: name,
-    manifestPath: manifest?.agentJsonPath || (manifest?.homeDir ? path.join(manifest.homeDir, 'agent.json') : null),
-    workdir,
-    rootClaudePath: workdir ? path.join(workdir, 'CLAUDE.md') : null,
-    rootAgentsPath: workdir ? path.join(workdir, 'AGENTS.md') : null,
-    docsClaudePath: docsDir ? path.join(docsDir, 'CLAUDE.md') : null,
-    docsAgentsPath: docsDir ? path.join(docsDir, 'AGENTS.md') : null,
-    workspaceSync: provisionPayload?.workspaceSync || null,
-  };
-}
-
-function removeManagedProjectPath(projectPath) {
-  if (!existsSync(projectPath)) return 'already-missing';
-  const stat = lstatSync(projectPath);
-  if (stat.isSymbolicLink()) {
-    unlinkSync(projectPath);
-    return 'unlinked';
-  }
-  if (stat.isDirectory()) {
-    rmSync(projectPath, { recursive: true, force: false });
-    return 'removed-directory';
-  }
-  unlinkSync(projectPath);
-  return 'removed-file';
-}
-
 function normalizeMetaText(value, maxLen = 4000) {
   if (value === null || value === undefined) return null;
   if (typeof value !== 'string') return null;
@@ -1584,391 +1235,10 @@ function normalizeMetaText(value, maxLen = 4000) {
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
 }
 
-function normalizeMetaIsoTimestamp(value) {
-  const raw = normalizeMetaText(value, 128);
-  if (!raw) return null;
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) return null;
-  return new Date(ms).toISOString();
-}
-
-function normalizeTaskStatus(value) {
-  const raw = normalizeMetaText(value, 32);
-  if (!raw) return null;
-  const lower = raw.toLowerCase();
-  if (['active', 'waiting', 'blocked', 'done'].includes(lower)) return lower;
-  return null;
-}
-
-function normalizeTaskMeta(value, fallbackOwner = null) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const status = normalizeTaskStatus(value.status);
-  if (!status) return null;
-  const owner = normalizeMetaText(value.owner, 128) || normalizeMetaText(fallbackOwner, 128);
-  const updatedAt = normalizeMetaIsoTimestamp(value.updated_at);
-  const heartbeatAt = normalizeMetaIsoTimestamp(value.heartbeat_at);
-  const waitingReason = normalizeMetaText(value.waiting_reason, 2000);
-  const waitingUntil = normalizeMetaIsoTimestamp(value.waiting_until);
-  const id = normalizeMetaText(value.id, 256);
-  if (!id || !owner || !updatedAt || !heartbeatAt) return null;
-  if (status === 'waiting') {
-    if (!waitingReason || !waitingUntil) return null;
-  }
+function normalizeHumanSyncMeta(value) {
   return {
-    id,
-    owner,
-    status,
-    updated_at: updatedAt,
-    heartbeat_at: heartbeatAt,
-    waiting_reason: status === 'waiting' ? waitingReason : null,
-    waiting_until: status === 'waiting' ? waitingUntil : null,
+    owner: normalizeMetaText(value?.owner, 256),
   };
-}
-
-function normalizeRuntimeProfileRole(value) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const framework = normalizeMetaText(value.framework, 32);
-  const provider = normalizeMetaText(value.provider, 64);
-  const model = normalizeMetaText(value.model, 256);
-  const reasoning = normalizeMetaText(value.reasoning, 64);
-  const extraArgs = normalizeMetaText(value.extraArgs, 4000);
-  if (!framework && !provider && !model && !reasoning && !extraArgs) return null;
-  return {
-    framework: framework || null,
-    provider: provider || null,
-    model: model || null,
-    reasoning: reasoning || null,
-    ...(extraArgs ? { extraArgs } : {}),
-  };
-}
-
-function normalizeRuntimeProfileMeta(value) {
-  if (value === null) return null;
-  if (!value || typeof value !== 'object') return null;
-  const primary = normalizeRuntimeProfileRole(value.primary);
-  const supervisor = normalizeRuntimeProfileRole(value.supervisor);
-  if (!primary && !supervisor) return null;
-  return {
-    primary: primary || null,
-    supervisor: supervisor || null,
-  };
-}
-
-function cloneMetaValue(value) {
-  if (value === null || value === undefined) return value ?? null;
-  return JSON.parse(JSON.stringify(value));
-}
-
-function redactMetaPathLikeText(value, maxLen = 1200) {
-  const text = normalizeMetaText(value, maxLen);
-  if (!text) return null;
-  return text.replace(/(^|[\s(])((?:\/[^/\s)]+)+\/?[^)\s]*)/g, '$1[path removed]');
-}
-
-function buildOperationalSubconsciousDetail(detail) {
-  const safe = cloneMetaValue(detail);
-  if (!safe || typeof safe !== 'object') return safe;
-
-  if (safe.runtime && typeof safe.runtime === 'object') {
-    const runtimeSummary = {
-      classification: safe.runtime.classification || 'transitional',
-      desiredEnabled: safe.runtime.desiredEnabled === true,
-      invocationConfigured: safe.runtime.invocationConfigured === true,
-      disabledReason: safe.runtime.disabledReason || null,
-    };
-    delete safe.runtime.settingsPath;
-    delete safe.runtime.pluginRoot;
-    delete safe.runtime.eventUrl;
-    delete safe.runtime.invokeUrl;
-    delete safe.runtime.runtimeMetaPath;
-    safe.runtime = runtimeSummary;
-  }
-  if (safe.provider && typeof safe.provider === 'object') {
-    delete safe.provider.lettaStateFile;
-  }
-  if (safe.upstream && typeof safe.upstream === 'object') {
-    delete safe.upstream.root;
-    delete safe.upstream.promptFile;
-    delete safe.upstream.scripts;
-    delete safe.upstream.durableHome;
-    delete safe.upstream.durableStateDir;
-    delete safe.upstream.conversationsFile;
-    delete safe.upstream.configPath;
-    if (safe.upstream.bootstrap && typeof safe.upstream.bootstrap === 'object') {
-      delete safe.upstream.bootstrap.workdir;
-      if (safe.upstream.bootstrap.blockedReason) {
-        safe.upstream.bootstrap.blockedReason = redactMetaPathLikeText(safe.upstream.bootstrap.blockedReason, 1200);
-      }
-    }
-    if (safe.upstream.session && typeof safe.upstream.session === 'object') {
-      delete safe.upstream.session.sessionStateFile;
-      delete safe.upstream.session.cwd;
-      if (safe.upstream.session.blockedReason) {
-        safe.upstream.session.blockedReason = redactMetaPathLikeText(safe.upstream.session.blockedReason, 1200);
-      }
-      if (safe.upstream.session.notify && typeof safe.upstream.session.notify === 'object' && safe.upstream.session.notify.blockedReason) {
-        safe.upstream.session.notify.blockedReason = redactMetaPathLikeText(safe.upstream.session.notify.blockedReason, 1200);
-      }
-    }
-    if (safe.upstream.userPrompt && typeof safe.upstream.userPrompt === 'object') {
-      delete safe.upstream.userPrompt.transcriptPath;
-      delete safe.upstream.userPrompt.transcriptExists;
-      delete safe.upstream.userPrompt.syncStateFile;
-      delete safe.upstream.userPrompt.scriptPath;
-      if (safe.upstream.userPrompt.blockedReason) {
-        safe.upstream.userPrompt.blockedReason = redactMetaPathLikeText(safe.upstream.userPrompt.blockedReason, 1200);
-      }
-    }
-    if (safe.upstream.preTool && typeof safe.upstream.preTool === 'object') {
-      delete safe.upstream.preTool.syncStateFile;
-      delete safe.upstream.preTool.scriptPath;
-      if (safe.upstream.preTool.blockedReason) {
-        safe.upstream.preTool.blockedReason = redactMetaPathLikeText(safe.upstream.preTool.blockedReason, 1200);
-      }
-    }
-    if (safe.upstream.stop && typeof safe.upstream.stop === 'object') {
-      delete safe.upstream.stop.transcriptPath;
-      delete safe.upstream.stop.transcriptExists;
-      delete safe.upstream.stop.syncStateFile;
-      delete safe.upstream.stop.scriptPath;
-      if (safe.upstream.stop.blockedReason) {
-        safe.upstream.stop.blockedReason = redactMetaPathLikeText(safe.upstream.stop.blockedReason, 1200);
-      }
-    }
-  }
-  if (safe.memory && typeof safe.memory === 'object') {
-    safe.memory = {
-      classification: safe.memory.classification || 'transitional',
-    };
-  }
-  if (safe.conversation && typeof safe.conversation === 'object') {
-    safe.conversation = {
-      classification: safe.conversation.classification || 'transitional',
-    };
-  }
-  if (safe.guidance && typeof safe.guidance === 'object') {
-    delete safe.guidance.text;
-    delete safe.guidance.preview;
-  }
-  if (safe.manualGuidance && typeof safe.manualGuidance === 'object') {
-    delete safe.manualGuidance.text;
-    delete safe.manualGuidance.preview;
-    if (!safe.guidance) safe.guidance = { ...safe.manualGuidance };
-  }
-  if (Object.prototype.hasOwnProperty.call(safe, 'lastRuntimeGuidance')) delete safe.lastRuntimeGuidance;
-  if (Object.prototype.hasOwnProperty.call(safe, 'lastInvocation')) delete safe.lastInvocation;
-  if (Array.isArray(safe.missingBackendPieces)) {
-    safe.missingBackendPieces = safe.missingBackendPieces.map((item) => redactMetaPathLikeText(item, 1200) || item);
-  }
-  return safe;
-}
-
-function buildSubconsciousAuthoritySummaryMeta(enabled, upstream, lettaAgentId = null) {
-  const bootstrap = (upstream && typeof upstream.bootstrap === 'object') ? upstream.bootstrap : {};
-  const session = (upstream && typeof upstream.session === 'object') ? upstream.session : {};
-  const userPrompt = (upstream && typeof upstream.userPrompt === 'object') ? upstream.userPrompt : {};
-  const preTool = (upstream && typeof upstream.preTool === 'object') ? upstream.preTool : {};
-  const stop = (upstream && typeof upstream.stop === 'object') ? upstream.stop : {};
-  const boundAgentId = normalizeMetaText(bootstrap.agentId || lettaAgentId, 256);
-  const bindingConfigured = Boolean(boundAgentId);
-  const sessionEstablished = session.established === true;
-  const progress = [
-    { key: 'stop', label: 'Stop', status: normalizeMetaText(stop.status, 64) || 'not-run' },
-    { key: 'preTool', label: 'PreToolUse', status: normalizeMetaText(preTool.status, 64) || 'not-run' },
-    { key: 'userPrompt', label: 'UserPromptSubmit', status: normalizeMetaText(userPrompt.status, 64) || 'not-run' },
-    { key: 'session', label: 'SessionStart', status: normalizeMetaText(session.status, 64) || 'not-run' },
-  ];
-  const latestProgress = progress.find((row) => row.status && row.status !== 'not-run') || progress[progress.length - 1];
-  let status = 'off';
-  let reason = enabled === true ? null : 'subconscious disabled';
-  if (enabled === true) {
-    if (sessionEstablished) {
-      status = 'active';
-      reason = null;
-    } else if (bindingConfigured || normalizeMetaText(bootstrap.status, 64) === 'configured') {
-      const sessionStatus = normalizeMetaText(session.status, 64);
-      status = 'degraded';
-      reason = normalizeMetaText(session.blockedReason, 1200)
-        || normalizeMetaText(bootstrap.blockedReason, 1200)
-        || ((sessionStatus === 'not-run' || sessionStatus === null)
-          ? 'authoritative upstream session not established'
-          : 'authoritative upstream path is configured but not established');
-    } else {
-      status = 'unconfigured';
-      reason = normalizeMetaText(bootstrap.blockedReason, 1200)
-        || 'authoritative upstream path is not configured';
-    }
-  }
-  return {
-    classification: 'authoritative',
-    path: 'upstream-letta',
-    status,
-    reason,
-    bindingConfigured,
-    agentId: boundAgentId || null,
-    sessionEstablished,
-    conversationEstablished: Boolean(session.conversationId),
-    latestProgress,
-  };
-}
-
-function buildSubconsciousFallbackSummaryMeta(guidanceText) {
-  const configured = typeof guidanceText === 'string' && guidanceText.trim().length > 0;
-  return {
-    classification: 'fallback',
-    status: configured ? 'configured' : 'none',
-    configured,
-    source: configured ? 'manual-state-file' : 'none',
-    note: 'Guidance is fallback configuration only; it is not the authoritative subconscious behavior path.',
-  };
-}
-
-function buildSubconsciousTransitionalSummaryMeta(runtime, memory = null, conversation = null) {
-  const runtimeDesired = runtime?.desiredEnabled === true;
-  let runtimeStatus = 'off';
-  if (runtimeDesired && runtime?.invocationConfigured === true) runtimeStatus = 'ready';
-  else if (runtimeDesired) runtimeStatus = 'degraded';
-  return {
-    classification: 'transitional',
-    runtimeStatus,
-    runtimeDesired,
-    runtimeInvocationConfigured: runtime?.invocationConfigured === true,
-    runtimeDisabledReason: normalizeMetaText(runtime?.disabledReason, 1200),
-    localMemoryConfigured: Number(memory?.entryCount || 0) > 0,
-    localConversationConfigured: Number(conversation?.sessionCount || 0) > 0,
-    note: 'Local runtime, memory, and conversation journals are transitional compatibility/debug surfaces only.',
-  };
-}
-
-function normalizePositiveMetaInt(value, fallback) {
-  const n = Number.parseInt(String(value ?? '').trim(), 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
-
-function normalizeMetaFloat(value, fallback) {
-  const n = Number.parseFloat(String(value ?? '').trim());
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function normalizeSubconsciousProviderInput(value) {
-  const raw = normalizeMetaText(value, 64);
-  if (!raw) return null;
-  const lower = raw.toLowerCase();
-  return ['deepseek', 'qwen', 'openai', 'openai-compatible'].includes(lower) ? lower : null;
-}
-
-function normalizeSubconsciousHooksInput(value) {
-  const raw = Array.isArray(value)
-    ? value
-    : String(value ?? '').split(',');
-  const out = [];
-  const seen = new Set();
-  for (const item of raw) {
-    const hook = normalizeMetaText(String(item ?? ''), 120);
-    if (!hook) continue;
-    if (!['UserPromptSubmit', 'PreToolUse'].includes(hook)) continue;
-    if (seen.has(hook)) continue;
-    seen.add(hook);
-    out.push(hook);
-  }
-  return out.length ? out : ['UserPromptSubmit', 'PreToolUse'];
-}
-
-const SUBCONSCIOUS_HOOK_NAMES = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop'];
-
-function detectInstalledSubconsciousHooks(settingsPath) {
-  if (!settingsPath || !existsSync(settingsPath)) return [];
-  const settings = safeReadJsonSync(settingsPath);
-  const hooksRoot = (settings && typeof settings.hooks === 'object' && settings.hooks) ? settings.hooks : {};
-  const installed = [];
-  for (const hookName of SUBCONSCIOUS_HOOK_NAMES) {
-    const rows = Array.isArray(hooksRoot[hookName]) ? hooksRoot[hookName] : [];
-    const hasManagedEntry = rows.some((entry) => {
-      const hooks = Array.isArray(entry?.hooks) ? entry.hooks : [];
-      return hooks.some((row) => typeof row?.command === 'string' && row.command.includes('hook-entry.mjs'));
-    });
-    if (hasManagedEntry) installed.push(hookName);
-  }
-  return installed;
-}
-
-function buildSubconsciousDetailPayload(name, manifest = null, detail = null) {
-  const stateDir = manifest?.stateDir || detail?.stateDir || null;
-  const workdir = manifest?.workdir || detail?.workdir || null;
-  const runtimeMetaPath = stateDir ? path.join(stateDir, 'subconscious', 'runtime.json') : null;
-  const lettaPath = stateDir ? path.join(stateDir, 'letta.json') : null;
-  const runtime = runtimeMetaPath && existsSync(runtimeMetaPath) ? safeReadJsonSync(runtimeMetaPath) : null;
-  const letta = lettaPath && existsSync(lettaPath) ? safeReadJsonSync(lettaPath) : null;
-  const settingsPath = runtime?.settingsPath || (workdir ? path.join(workdir, '.claude', 'settings.json') : null);
-  const pluginRoot = runtime?.pluginRoot || (stateDir ? path.join(stateDir, 'subconscious', 'claude-agentchat') : null);
-  const hookScriptPath = pluginRoot ? path.join(pluginRoot, 'scripts', 'hook-entry.mjs') : null;
-  const installedHooks = detectInstalledSubconsciousHooks(settingsPath);
-  const guidanceText = normalizeMetaText(letta?.guidance, 6000) || '';
-  const eventUrl = normalizeMetaText(runtime?.eventUrl, 2048);
-  const upstream = (runtime?.upstream && typeof runtime.upstream === 'object') ? runtime.upstream : {};
-  if (upstream && typeof upstream === 'object' && !upstream.classification) upstream.classification = 'authoritative';
-  const missingBackendPieces = [
-    'Direct upstream reuse may be recorded in runtime metadata, but the fallback detail path cannot execute the upstream Letta bootstrap itself.',
-    'Real provider/model config path for subconscious reasoning is not implemented in this fallback path.',
-    'Real memory state store semantics beyond a local state file are not implemented.',
-    'No actual Letta/LLM invocation boundary is configured or executed by this fallback scaffold payload.',
-  ];
-  const runtimeContract = {
-    classification: 'transitional',
-    hookRuntimeInstalled: Boolean(hookScriptPath && existsSync(hookScriptPath)),
-    hookBindingsInstalled: installedHooks.length === SUBCONSCIOUS_HOOK_NAMES.length,
-    installedHooks,
-    settingsPath: settingsPath || null,
-    pluginRoot: pluginRoot || null,
-    eventSinkConfigured: Boolean(eventUrl),
-    eventUrl: eventUrl || null,
-    runtimeMetaPath: runtimeMetaPath || null,
-    updatedAt: normalizeMetaText(runtime?.updatedAt, 128),
-  };
-  const providerContract = {
-    provider: normalizeMetaText(letta?.provider, 128) || 'letta',
-    mode: normalizeMetaText(letta?.mode, 128) || 'claude-subconscious',
-    lettaAgentId: normalizeMetaText(letta?.agentId || letta?.lettaAgentId, 256),
-    resolutionSource: normalizeMetaText(letta?.resolutionSource, 64),
-    lettaStateFile: lettaPath || null,
-    backendRuntimeConfigured: false,
-    modelConfigConfigured: false,
-    memoryStoreConfigured: false,
-    invocationConfigured: false,
-  };
-  const authority = buildSubconsciousAuthoritySummaryMeta(
-    manifest?.subconsciousEnabled === true || detail?.subconsciousEnabled === true,
-    upstream,
-    providerContract.lettaAgentId,
-  );
-  const fallback = buildSubconsciousFallbackSummaryMeta(guidanceText);
-  const transitional = buildSubconsciousTransitionalSummaryMeta(runtimeContract);
-
-  return buildOperationalSubconsciousDetail({
-    ok: true,
-    agent: name,
-    stage: 'scaffold',
-    writable: Boolean(manifest?.stateDir),
-    enabled: manifest?.subconsciousEnabled === true || detail?.subconsciousEnabled === true,
-    authority,
-    fallback,
-    guidance: {
-      classification: 'fallback',
-      configured: guidanceText.length > 0,
-      source: guidanceText ? 'manual-state-file' : 'none',
-      role: 'fallback',
-      text: guidanceText,
-      preview: guidanceText.length > 240 ? `${guidanceText.slice(0, 240)}...` : guidanceText,
-      updatedAt: normalizeMetaText(letta?.updatedAt, 128),
-    },
-    runtime: runtimeContract,
-    transitional,
-    provider: providerContract,
-    upstream,
-    missingBackendPieces,
-  });
 }
 
 app.get('/api/agents/detail/:name', async (req, res) => {
@@ -1977,7 +1247,6 @@ app.get('/api/agents/detail/:name', async (req, res) => {
 
   const detail = { name, homeRoot: AGENTCHAT_HOMEDIR };
   const { metaPath, meta: localMeta } = loadLocalAgentMeta(name);
-  const v1Manifest = loadV1Manifest(name, localMeta);
 
   // From backend-v2
   try {
@@ -1988,21 +1257,12 @@ app.get('/api/agents/detail/:name', async (req, res) => {
       detail.groups = agent.groups || [];
       detail.server = agent.server || null;
       detail.tmux = agent.tmux || null;
-      detail.agentModelVersion = agent.agentModelVersion || null;
-      detail.layoutVersion = Number(agent.layoutVersion) || null;
-      detail.agentId = agent.agentId || null;
-      detail.homeDir = agent.homeDir || null;
       detail.workdir = agent.workdir || null;
-      detail.stateDir = agent.stateDir || null;
-      detail.subconsciousEnabled = agent.subconsciousEnabled === true;
-      detail.managedProjects = Array.isArray(agent.managedProjects) ? agent.managedProjects : [];
       detail.human = (agent.human && typeof agent.human === 'object') ? agent.human : {};
-      detail.task = normalizeTaskMeta(agent.task, name);
-      detail.runtimeProfile = normalizeRuntimeProfileMeta(agent.runtimeProfile);
       detail.role = agent.role || null;
     }
   } catch (e) {
-    console.debug(`[server] backend subconscious detail fetch skipped for ${name}: ${e.message}`);
+    console.debug(`[server] backend agent detail fetch skipped for ${name}: ${e.message}`);
   }
 
   // From local meta.json
@@ -2014,51 +1274,12 @@ app.get('/api/agents/detail/:name', async (req, res) => {
     detail.extraArgs = localMeta.extraArgs || null;
     detail.lastUp = localMeta.lastUp || null;
     detail.lastDown = localMeta.lastDown || null;
-    detail.agentModelVersion = detail.agentModelVersion || localMeta.agentModelVersion || null;
-    detail.layoutVersion = detail.layoutVersion || Number(localMeta.layoutVersion) || null;
-    detail.agentId = detail.agentId || localMeta.agentId || null;
-    detail.homeDir = detail.homeDir || localMeta.homeDir || null;
     detail.workdir = detail.workdir || localMeta.workdir || null;
-    detail.stateDir = detail.stateDir || localMeta.stateDir || null;
-    detail.task = detail.task || normalizeTaskMeta(localMeta.task, name);
-    detail.runtimeProfile = detail.runtimeProfile || normalizeRuntimeProfileMeta(localMeta.runtimeProfile);
-  }
-
-  if (v1Manifest) {
-    detail.v1 = true;
-    detail.agentJsonPath = v1Manifest.agentJsonPath || path.join(v1Manifest.homeDir, 'agent.json');
-    detail.agentType = v1Manifest.type || detail.agentType || null;
-    detail.path = v1Manifest.workdir || detail.path || null;
-    detail.agentModelVersion = v1Manifest.agentModelVersion || detail.agentModelVersion || '1.0';
-    detail.layoutVersion = Number(v1Manifest.layoutVersion) || detail.layoutVersion || 1;
-    detail.agentId = v1Manifest.id || detail.agentId || null;
-    detail.homeDir = v1Manifest.homeDir || detail.homeDir || null;
-    detail.workdir = v1Manifest.workdir || detail.workdir || null;
-    detail.stateDir = v1Manifest.stateDir || detail.stateDir || null;
-    detail.subconsciousEnabled = v1Manifest.subconsciousEnabled === true;
-    detail.managedProjects = Array.isArray(v1Manifest.managedProjects) ? v1Manifest.managedProjects : [];
-    detail.human = (v1Manifest.human && typeof v1Manifest.human === 'object')
-      ? v1Manifest.human
-      : (detail.human || {});
-    detail.task = normalizeTaskMeta(v1Manifest.task, name);
-    detail.runtimeProfile = normalizeRuntimeProfileMeta(v1Manifest.runtimeProfile);
-  } else {
-    detail.v1 = false;
   }
 
   const humanMeta = (detail.human && typeof detail.human === 'object') ? detail.human : {};
   detail.human = normalizeHumanSyncMeta(humanMeta);
   detail.owner = typeof humanMeta.owner === 'string' ? humanMeta.owner : null;
-  if (detail.stateDir) {
-    const lettaPath = path.join(detail.stateDir, 'letta.json');
-    const letta = existsSync(lettaPath) ? safeReadJsonSync(lettaPath) : null;
-    const guidance = normalizeMetaText(letta?.guidance, 6000) || '';
-    detail.subconsciousGuidanceText = guidance;
-    detail.subconsciousGuidancePreview = guidance.length > 240 ? `${guidance.slice(0, 240)}...` : guidance;
-  } else {
-    detail.subconsciousGuidanceText = '';
-    detail.subconsciousGuidancePreview = '';
-  }
 
   // Idle info (sync — reads from in-memory snapshot cache)
   if (detail.tmux && isLocalAgentServer(detail.server)) {
@@ -2067,10 +1288,7 @@ app.get('/api/agents/detail/:name', async (req, res) => {
   }
 
   // Parallel: resume-id, agent type probe, docs payload
-  const resumeRoot = detail.v1 && detail.stateDir
-    ? detail.stateDir
-    : path.join(AGENTS_DATA_DIR, name);
-  const docsWorkspacePath = detail.workdir || v1Manifest?.workdir || AGENTCHAT_HOMEDIR;
+  const resumeRoot = path.join(AGENTS_DATA_DIR, name);
   const needsTypeProbe = detail.tmux && isLocalAgentServer(detail.server) && !detail.agentType;
 
   const [resumeResult, typeResult, docsResult] = await Promise.allSettled([
@@ -2093,7 +1311,7 @@ app.get('/api/agents/detail/:name', async (req, res) => {
           })
           .catch(e => { console.debug(`[server] agent type probe skipped for ${name}: ${e.message}`); return null; })
       : Promise.resolve(null),
-    buildAgentDocsPayload(name, docsWorkspacePath, v1Manifest),
+    buildAgentDocsPayload(name, detail.workdir),
   ]);
 
   detail.resumeId = resumeResult.status === 'fulfilled' ? resumeResult.value : null;
@@ -2104,35 +1322,6 @@ app.get('/api/agents/detail/:name', async (req, res) => {
 
   res.json(detail);
 });
-
-app.get('/api/subconscious/detail/:name', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-  try {
-    const backendUrl = new URL(`${BACKEND_V2_URL}/api/subconscious/detail/${encodeURIComponent(name)}`);
-    if (normalizeMetaText(String(req.query?.debug ?? ''), 8) === '1') {
-      backendUrl.searchParams.set('debug', '1');
-    }
-    const r = await backendFetch(backendUrl);
-    const data = await r.json().catch(() => ({ error: `backend status ${r.status}` }));
-    if (r.ok) return res.json(data);
-  } catch (e) {
-    console.debug(`[server] backend agent detail fetch skipped for ${name}: ${e.message}`);
-  }
-
-  const { meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  let detail = null;
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/agents/${encodeURIComponent(name)}`);
-    detail = await r.json();
-  } catch (e) {
-    console.debug(`[server] backend agent detail fetch skipped for ${name}: ${e.message}`);
-  }
-  return res.json(buildSubconsciousDetailPayload(name, manifest, detail));
-});
-
-installSubconsciousProxyRoutes(app, { backendBaseUrl: BACKEND_V2_URL, backendFetch });
 
 app.get('/api/agents/:name/unread-messages', async (req, res) => {
   const name = req.params.name;
@@ -2247,32 +1436,6 @@ app.patch('/api/agents/:name', async (req, res) => {
   }
 });
 
-app.post('/api/agents/create', async (req, res) => {
-  const body = req.body || {};
-  if (!body.name || !/^[\w\-]+$/.test(body.name)) return res.status(400).json({ error: 'invalid agent name' });
-  try {
-    const check = await backendFetch(`${BACKEND_V2_URL}/api/agents/${encodeURIComponent(body.name)}`);
-    if (check.ok) {
-      const existing = await check.json();
-      if (existing && existing.name) {
-        return res.status(409).json({ error: 'agent already exists' });
-      }
-    }
-  } catch {}
-  try {
-    const r = await backendFetch(`${BACKEND_V2_URL}/api/agents`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const data = await r.json();
-    if (!r.ok) return res.status(r.status).json(data);
-    res.json(data);
-  } catch (e) {
-    res.status(502).json({ error: 'backend unreachable', detail: e.message });
-  }
-});
-
 app.post('/api/agents/:name/start', async (req, res) => {
   const name = req.params.name;
   if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
@@ -2290,270 +1453,6 @@ app.post('/api/agents/:name/start', async (req, res) => {
   }
 });
 
-app.patch('/api/agents/:name/home-metadata', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { metaPath, meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest) {
-    return res.status(404).json({ error: 'v1 agent manifest not found' });
-  }
-
-  const body = req.body || {};
-  const next = { ...manifest };
-  const nextHuman = {
-    ...((manifest?.human && typeof manifest.human === 'object') ? manifest.human : {}),
-    owner: normalizeMetaText(manifest?.human?.owner, 256),
-  };
-
-  if (Object.prototype.hasOwnProperty.call(body, 'owner')) {
-    nextHuman.owner = normalizeMetaText(body.owner, 256);
-  }
-  if (Object.prototype.hasOwnProperty.call(body, 'managedProjects')) {
-    next.managedProjects = sanitizeManagedProjects(body.managedProjects);
-  } else if (!Array.isArray(next.managedProjects)) {
-    next.managedProjects = [];
-  }
-  if (Object.prototype.hasOwnProperty.call(body, 'task')) {
-    const nextTask = normalizeTaskMeta(body.task, name);
-    if (body.task !== null && !nextTask) {
-      return res.status(400).json({ error: 'invalid task payload' });
-    }
-    next.task = nextTask;
-  }
-  if (Object.prototype.hasOwnProperty.call(body, 'runtimeProfile')) {
-    const nextRuntimeProfile = normalizeRuntimeProfileMeta(body.runtimeProfile);
-    if (body.runtimeProfile !== null && !nextRuntimeProfile) {
-      return res.status(400).json({ error: 'invalid runtimeProfile payload' });
-    }
-    next.runtimeProfile = nextRuntimeProfile;
-  }
-  if (Object.prototype.hasOwnProperty.call(body, 'subconsciousEnabled')) {
-    next.subconsciousEnabled = body.subconsciousEnabled === true;
-  }
-
-  next.human = nextHuman;
-  next.updatedAt = new Date().toISOString();
-  writeV1Manifest(next.agentJsonPath || path.join(next.homeDir, 'agent.json'), next);
-
-  syncLocalAgentMetaFromManifest(name, metaPath, localMeta, next, nextHuman);
-  const backendSync = await syncBackendAgentHomeState(name, next, nextHuman);
-
-  return res.json({
-    ok: backendSync?.ok === true,
-    localWriteOk: true,
-    agent: name,
-    backendSync,
-    metadata: {
-      owner: nextHuman.owner,
-      subconsciousEnabled: next.subconsciousEnabled === true,
-      managedProjects: Array.isArray(next.managedProjects) ? next.managedProjects : [],
-      agentModelVersion: next.agentModelVersion || '1.0',
-      layoutVersion: Number(next.layoutVersion) || 1,
-      agentId: next.id || null,
-      homeDir: next.homeDir || null,
-      workdir: next.workdir || null,
-      stateDir: next.stateDir || null,
-      manifestPath: next.agentJsonPath || path.join(next.homeDir, 'agent.json'),
-      task: normalizeTaskMeta(next.task, name),
-      runtimeProfile: normalizeRuntimeProfileMeta(next.runtimeProfile),
-    },
-  });
-});
-
-app.get('/api/agents/:name/projects', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest) {
-    return res.status(404).json({ error: 'v1 agent manifest not found' });
-  }
-  return res.json(buildProjectsControlPayload(name, manifest));
-});
-
-app.post('/api/agents/:name/projects/import', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { metaPath, meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest?.homeDir || !manifest?.workdir || !manifest?.id) {
-    return res.status(404).json({ error: 'v1 agent manifest not found' });
-  }
-
-  const body = req.body || {};
-  const sourceInput = String(body.sourcePath ?? body.projectPath ?? '').trim();
-  if (!sourceInput) {
-    return res.status(400).json({ error: 'sourcePath is required' });
-  }
-  const sourcePath = path.resolve(sourceInput);
-  let sourceStat = null;
-  try {
-    sourceStat = await statAsync(sourcePath);
-  } catch {
-    return res.status(400).json({ error: `source path does not exist: ${sourcePath}` });
-  }
-  if (!sourceStat.isDirectory()) {
-    return res.status(400).json({ error: `source path is not a directory: ${sourcePath}` });
-  }
-
-  const projectMode = String(body.mode ?? body.projectMode ?? 'copy').trim().toLowerCase();
-  if (projectMode !== 'copy' && projectMode !== 'symlink') {
-    return res.status(400).json({ error: 'mode must be copy or symlink' });
-  }
-  const projectName = normalizeMetaText(body.projectName ?? body.name, 256);
-  let provisionPayload = null;
-  try {
-    provisionPayload = await runProvisionForManifest(manifest, localMeta, {
-      projectPath: sourcePath,
-      projectMode,
-      projectName,
-    });
-  } catch (e) {
-    const stderr = String(e?.stderr || '').trim();
-    const stdout = String(e?.stdout || '').trim();
-    const detail = stderr || stdout || e?.message || 'project import failed';
-    const status = /already exists and differs/i.test(detail) ? 409 : 400;
-    return res.status(status).json({ ok: false, error: detail });
-  }
-
-  const next = loadV1Manifest(name, localMeta);
-  if (!next) {
-    return res.status(500).json({ ok: false, error: 'project import completed but manifest reload failed' });
-  }
-  syncLocalAgentMetaFromManifest(name, metaPath, localMeta, next);
-  const backendSync = await syncBackendAgentHomeState(name, next);
-  const importedProject = Array.isArray(next.managedProjects) && next.managedProjects.length
-    ? next.managedProjects[next.managedProjects.length - 1]
-    : null;
-
-  return res.json({
-    ...buildProjectsControlPayload(name, next),
-    ok: backendSync?.ok === true,
-    localWriteOk: true,
-    backendSync,
-    importedProject,
-    materialization: provisionPayload?.materialization || null,
-  });
-});
-
-app.post('/api/agents/:name/projects/remove', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { metaPath, meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest?.homeDir || !manifest?.workdir || !manifest?.id) {
-    return res.status(404).json({ error: 'v1 agent manifest not found' });
-  }
-
-  const body = req.body || {};
-  const projectName = normalizeMetaText(body.projectName ?? body.name, 256);
-  const projectPath = normalizeMetaText(body.projectPath ?? body.path, 4096);
-  if (!projectName && !projectPath) {
-    return res.status(400).json({ error: 'projectName or projectPath is required' });
-  }
-  const managedProjects = Array.isArray(manifest.managedProjects) ? manifest.managedProjects : [];
-  const matches = managedProjects.filter((row) => {
-    const nameMatch = projectName ? String(row?.name || '') === projectName : true;
-    const pathMatch = projectPath ? path.resolve(String(row?.path || '')) === path.resolve(projectPath) : true;
-    return nameMatch && pathMatch;
-  });
-  if (matches.length === 0) {
-    return res.status(404).json({ error: 'managed project not found' });
-  }
-  if (!projectPath && matches.length > 1) {
-    return res.status(409).json({ error: 'managed project selection is ambiguous' });
-  }
-  const target = matches[0];
-  const deleteFiles = body.deleteFiles === true;
-  const projectRoot = path.join(manifest.workdir, 'projects');
-  let fileAction = 'not-requested';
-  if (deleteFiles) {
-    if (!isSubpathOf(projectRoot, target.path)) {
-      return res.status(400).json({ error: 'deleteFiles is allowed only for paths under workdir/projects' });
-    }
-    try {
-      fileAction = removeManagedProjectPath(target.path);
-    } catch (e) {
-      return res.status(400).json({ ok: false, error: e?.message || 'project removal failed' });
-    }
-  }
-
-  const next = {
-    ...manifest,
-    managedProjects: managedProjects.filter((row) => !(String(row?.name || '') === String(target.name || '') && path.resolve(String(row?.path || '')) === path.resolve(String(target.path || '')))),
-    updatedAt: new Date().toISOString(),
-  };
-  writeV1Manifest(next.agentJsonPath || path.join(next.homeDir, 'agent.json'), next);
-  syncLocalAgentMetaFromManifest(name, metaPath, localMeta, next);
-  const backendSync = await syncBackendAgentHomeState(name, next);
-
-  return res.json({
-    ...buildProjectsControlPayload(name, next),
-    ok: backendSync?.ok === true,
-    localWriteOk: true,
-    backendSync,
-    removedProject: target,
-    deleteFiles,
-    fileAction,
-  });
-});
-
-app.post('/api/agents/:name/workspace/migrate-entry-files', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { metaPath, meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest?.homeDir || !manifest?.workdir || !manifest?.id) {
-    return res.status(404).json({ error: 'v1 agent manifest not found' });
-  }
-
-  let provisionPayload = null;
-  try {
-    provisionPayload = await runProvisionForManifest(manifest, localMeta);
-  } catch (e) {
-    const stderr = String(e?.stderr || '').trim();
-    const stdout = String(e?.stdout || '').trim();
-    const detail = stderr || stdout || e?.message || 'workspace migration failed';
-    return res.status(400).json({ ok: false, error: detail });
-  }
-
-  const next = loadV1Manifest(name, localMeta);
-  if (!next) {
-    return res.status(500).json({ ok: false, error: 'workspace migration completed but manifest reload failed' });
-  }
-  syncLocalAgentMetaFromManifest(name, metaPath, localMeta, next);
-  const backendSync = await syncBackendAgentHomeState(name, next);
-
-  return res.json({
-    ...buildWorkspaceEntryMigrationPayload(name, next, provisionPayload),
-    ok: backendSync?.ok === true,
-    localWriteOk: true,
-    backendSync,
-  });
-});
-
-app.get('/api/agents/:name/hooks', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-  const { meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  const stateDir = manifest?.stateDir || localMeta?.stateDir || null;
-  if (!stateDir) return res.json({ hooks: null });
-  const hooksPath = path.join(stateDir, 'subconscious', 'claude-agentchat', 'hooks', 'hooks.json');
-  try {
-    const hooks = JSON.parse(readFileSync(hooksPath, 'utf8'));
-    return res.json({ hooks });
-  } catch {
-    return res.json({ hooks: null });
-  }
-});
-
 app.get('/api/config/mcp', (_req, res) => {
   const homedir = process.env.HOME || process.env.USERPROFILE || '/root';
   const settingsPath = path.join(homedir, '.claude', 'settings.json');
@@ -2568,178 +1467,6 @@ app.get('/api/config/mcp', (_req, res) => {
   } catch {
     return res.json({ mcpServers: {} });
   }
-});
-
-app.patch('/api/agents/:name/subconscious-guidance', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest?.stateDir) {
-    return res.status(404).json({ error: 'v1 subconscious state not found' });
-  }
-
-  const body = req.body || {};
-  const guidance = normalizeMetaText(body.guidance, 6000)
-    || normalizeMetaText(body.manualGuidance, 6000)
-    || '';
-  const lettaPath = path.join(manifest.stateDir, 'letta.json');
-  const existing = safeReadJsonSync(lettaPath) || {};
-  const now = new Date().toISOString();
-  const next = {
-    ...(existing && typeof existing === 'object' ? existing : {}),
-    provider: normalizeMetaText(existing.provider, 128) || 'letta',
-    mode: normalizeMetaText(existing.mode, 128) || 'claude-subconscious',
-    enabled: manifest.subconsciousEnabled === true,
-    agentName: normalizeMetaText(existing.agentName, 128) || manifest.name || name,
-    agentId: normalizeMetaText(existing.agentId || existing.lettaAgentId, 256) || manifest.id || name,
-    resolutionSource: normalizeMetaText(existing.resolutionSource, 64) || 'state',
-    guidance,
-    createdAt: normalizeMetaText(existing.createdAt, 128) || now,
-    updatedAt: now,
-  };
-
-  mkdirSync(path.dirname(lettaPath), { recursive: true });
-  writeFileSync(lettaPath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
-
-  return res.json({
-    ok: true,
-    agent: name,
-    guidance: {
-      configured: guidance.length > 0,
-      source: guidance ? 'manual-state-file' : 'none',
-      text: guidance,
-      updatedAt: now,
-      lettaPath,
-    },
-  });
-});
-
-app.patch('/api/agents/:name/subconscious-runtime', async (req, res) => {
-  const name = req.params.name;
-  if (!/^[\w\-]+$/.test(name)) return res.status(400).json({ error: 'invalid name' });
-
-  const { meta: localMeta } = loadLocalAgentMeta(name);
-  const manifest = loadV1Manifest(name, localMeta);
-  if (!manifest?.stateDir) {
-    return res.status(404).json({ error: 'v1 subconscious state not found' });
-  }
-
-  const lettaPath = path.join(manifest.stateDir, 'letta.json');
-  const runtimeMetaPath = path.join(manifest.stateDir, 'subconscious', 'runtime.json');
-  const existing = safeReadJsonSync(lettaPath) || {};
-  const runtimeMeta = safeReadJsonSync(runtimeMetaPath) || {};
-  const existingRuntime = (existing.runtime && typeof existing.runtime === 'object') ? existing.runtime : {};
-  const body = req.body || {};
-  const hasProvider = Object.prototype.hasOwnProperty.call(body, 'provider');
-  const providerRaw = typeof body.provider === 'string' ? body.provider.trim() : '';
-  const clearProvider = hasProvider && providerRaw === '';
-  const provider = clearProvider ? null : normalizeSubconsciousProviderInput(body.provider);
-  if (hasProvider && !clearProvider && !provider) {
-    return res.status(400).json({ error: 'invalid subconscious provider' });
-  }
-
-  const hasModel = Object.prototype.hasOwnProperty.call(body, 'model');
-  const modelRaw = typeof body.model === 'string' ? body.model.trim() : '';
-  const clearModel = hasModel && modelRaw === '';
-  const model = clearModel ? null : normalizeMetaText(body.model, 256);
-
-  const hasEndpoint = Object.prototype.hasOwnProperty.call(body, 'endpoint');
-  const endpointRaw = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
-  const clearEndpoint = hasEndpoint && endpointRaw === '';
-  const endpoint = clearEndpoint ? null : normalizeMetaText(body.endpoint, 2048);
-
-  const hasKeyEnv = Object.prototype.hasOwnProperty.call(body, 'keyEnv');
-  const keyEnvRaw = typeof body.keyEnv === 'string' ? body.keyEnv.trim() : '';
-  const clearKeyEnv = hasKeyEnv && keyEnvRaw === '';
-  const keyEnv = clearKeyEnv ? null : normalizeMetaText(body.keyEnv, 128);
-  if (hasKeyEnv && !clearKeyEnv && !keyEnv) {
-    return res.status(400).json({ error: 'invalid subconscious key env' });
-  }
-
-  const now = new Date().toISOString();
-  const nextRuntime = {
-    ...existingRuntime,
-    enabled: Object.prototype.hasOwnProperty.call(body, 'enabled')
-      ? body.enabled === true
-      : (existingRuntime.enabled !== false),
-    timeoutMs: Object.prototype.hasOwnProperty.call(body, 'timeoutMs')
-      ? normalizePositiveMetaInt(body.timeoutMs, 8000)
-      : normalizePositiveMetaInt(existingRuntime.timeoutMs, 8000),
-    maxTokens: Object.prototype.hasOwnProperty.call(body, 'maxTokens')
-      ? normalizePositiveMetaInt(body.maxTokens, 220)
-      : normalizePositiveMetaInt(existingRuntime.maxTokens, 220),
-    temperature: Object.prototype.hasOwnProperty.call(body, 'temperature')
-      ? normalizeMetaFloat(body.temperature, 0.2)
-      : normalizeMetaFloat(existingRuntime.temperature, 0.2),
-    allowedHooks: Object.prototype.hasOwnProperty.call(body, 'allowedHooks')
-      ? normalizeSubconsciousHooksInput(body.allowedHooks)
-      : normalizeSubconsciousHooksInput(existingRuntime.allowedHooks),
-  };
-  if (hasProvider) {
-    if (clearProvider) delete nextRuntime.provider;
-    else nextRuntime.provider = provider;
-  }
-  if (hasModel) {
-    if (clearModel) delete nextRuntime.model;
-    else nextRuntime.model = model || '';
-  }
-  if (hasEndpoint) {
-    if (clearEndpoint) delete nextRuntime.endpoint;
-    else nextRuntime.endpoint = endpoint || '';
-  }
-  if (hasKeyEnv) {
-    if (clearKeyEnv) delete nextRuntime.keyEnv;
-    else nextRuntime.keyEnv = keyEnv;
-  }
-
-  const next = {
-    ...(existing && typeof existing === 'object' ? existing : {}),
-    provider: normalizeMetaText(existing.provider, 128) || 'letta',
-    mode: normalizeMetaText(existing.mode, 128) || 'claude-subconscious',
-    enabled: manifest.subconsciousEnabled === true,
-    agentName: normalizeMetaText(existing.agentName, 128) || manifest.name || name,
-    agentId: normalizeMetaText(existing.agentId || existing.lettaAgentId, 256) || manifest.id || name,
-    resolutionSource: normalizeMetaText(existing.resolutionSource, 64) || 'state',
-    guidance: normalizeMetaText(existing.guidance, 6000) || '',
-    runtime: nextRuntime,
-    createdAt: normalizeMetaText(existing.createdAt, 128) || now,
-    updatedAt: now,
-  };
-  mkdirSync(path.dirname(lettaPath), { recursive: true });
-  writeFileSync(lettaPath, `${JSON.stringify(next, null, 2)}\n`, 'utf-8');
-
-  const nextRuntimeMeta = {
-    ...(runtimeMeta && typeof runtimeMeta === 'object' ? runtimeMeta : {}),
-    backendMode: 'runtime-contract',
-    reasoningRuntime: 'llm-compatible',
-    memoryStore: (runtimeMeta && typeof runtimeMeta.memoryStore === 'object')
-      ? runtimeMeta.memoryStore
-        : {
-          kind: 'local-episodic-journal',
-          path: path.join(manifest.stateDir, 'subconscious', 'memory.json'),
-          retrievalStrategy: 'keyword-overlap-recency',
-        },
-    conversationStore: (runtimeMeta && typeof runtimeMeta.conversationStore === 'object')
-      ? runtimeMeta.conversationStore
-      : {
-          kind: 'claude-jsonl-session-journal',
-          path: path.join(manifest.stateDir, 'subconscious', 'conversations.json'),
-          syncSource: 'claude-jsonl-transcript',
-        },
-    updatedAt: now,
-  };
-  mkdirSync(path.dirname(runtimeMetaPath), { recursive: true });
-  writeFileSync(runtimeMetaPath, `${JSON.stringify(nextRuntimeMeta, null, 2)}\n`, 'utf-8');
-
-  return res.json({
-    ok: true,
-    agent: name,
-    runtime: nextRuntime,
-    runtimeMetaPath,
-    lettaPath,
-  });
 });
 
 app.post('/api/agents/:name/offline', async (req, res) => {
@@ -2864,10 +1591,6 @@ app.delete('/api/framework-presets/:id', async (req, res) => {
     res.status(r.status).json(data);
   } catch (e) { res.status(502).json({ error: 'backend unreachable', detail: e.message }); }
 });
-
-installTaskProxyRoutes(app, { backendBaseUrl: BACKEND_V2_URL, backendFetch });
-installSupervisorProxyRoutes(app, { backendBaseUrl: BACKEND_V2_URL, backendFetch });
-installSubconsciousEventProxyRoutes(app, { backendBaseUrl: BACKEND_V2_URL, backendFetch });
 
 // SSE for queue updates (reuse existing SSE clients, send typed events)
 function queueSnapshot() {
@@ -3209,7 +1932,7 @@ async function sweepPaneSnapshots() {
 installAlertProxyRoutes(app, { backendBaseUrl: BACKEND_V2_URL, backendFetch });
 
 // Backend SSE consumer — forward alert events to dashboard clients
-const ALERT_SSE_EVENTS = new Set(['alert_created', 'alert_updated', 'alert_resolved', 'alert_deleted', 'message', 'task_created', 'task_updated', 'task_deleted']);
+const ALERT_SSE_EVENTS = new Set(['alert_created', 'alert_updated', 'alert_resolved', 'alert_deleted', 'message']);
 let backendSSEAbort = null;
 async function connectBackendSSE() {
   if (!runtimeLoopsStarted) return;

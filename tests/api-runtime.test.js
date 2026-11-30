@@ -1305,9 +1305,8 @@ describe('backend runtime API', () => {
       agents: {
         alpha: {
           name: 'alpha',
-          type: 'agent',
+          type: 'claude',
           kind: 'agent',
-          agentModelVersion: 'v1',
           online: true,
           manualDown: false,
           tmux: 'alpha:0.0',

@@ -40,12 +40,10 @@ describe('backend API smoke', () => {
     envSnapshot = snapshotEnv([
       'AGENT_CHAT_RUNTIME_DIR',
       'API_TOKEN',
-      'SUPERVISOR_ENABLED',
       'AGENT_SCOPE_MONITOR_ENABLED',
     ]);
     process.env.AGENT_CHAT_RUNTIME_DIR = runtimeDir;
     process.env.API_TOKEN = 'api-smoke-test-token';
-    process.env.SUPERVISOR_ENABLED = 'false';
     process.env.AGENT_SCOPE_MONITOR_ENABLED = 'false';
 
     const backendUrl = pathToFileURL(path.resolve('backend-v2.js')).href;
